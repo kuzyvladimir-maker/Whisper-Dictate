@@ -97,6 +97,10 @@ final class Settings {
     var audioFormat = "aac"   // "aac" (smaller upload) or "wav"
     var whisperCli = ""
     var whisperModel = ""
+    // Local engine: "" = whisper.cpp (ggml-small, as before); otherwise a SpeechModels id run by
+    // transcribe.cpp (GigaAM, Parakeet, Whisper GGUF). Falls back to whisper.cpp if not downloaded.
+    var localModel = ""
+    var transcribeCli = ""
 
     private init() { load() }
 
@@ -148,6 +152,8 @@ final class Settings {
         if let v = obj["audio_format"] as? String, v == "aac" || v == "wav" { audioFormat = v }
         if let v = obj["whisper_cli"] as? String { whisperCli = v }
         if let v = obj["whisper_model"] as? String { whisperModel = v }
+        if let v = obj["local_model"] as? String { localModel = v }
+        if let v = obj["transcribe_cli"] as? String { transcribeCli = v }
     }
 
     func save() {
@@ -176,6 +182,8 @@ final class Settings {
             "audio_format": audioFormat,
             "whisper_cli": whisperCli,
             "whisper_model": whisperModel,
+            "local_model": localModel,
+            "transcribe_cli": transcribeCli,
         ]
         do {
             try FileManager.default.createDirectory(at: Paths.configDir, withIntermediateDirectories: true,

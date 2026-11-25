@@ -17,10 +17,29 @@ enum LocalWhisperError: Error, LocalizedError {
     }
 }
 
+struct LocalEngine {
+    let cli: String
+    let model: String
+    let name: String              // for the menu and the log
+    let transcribeCpp: Bool       // transcribe-cli (GGUF) vs whisper-cli (ggml .bin)
+    let takesLanguage: Bool
+}
+
 final class LocalWhisper {
     private let queue = DispatchQueue(label: "local-whisper")
 
-    func locate() -> (cli: String, model: String)? {
+    /// The selected transcribe.cpp model if it is downloaded, otherwise whisper.cpp as before.
+    func locate(modelID: String? = nil) -> LocalEngine? {
+        let id = modelID ?? Settings.shared.localModel
+        if !id.isEmpty, let m = SpeechModels.model(id: id), let file = SpeechModels.file(for: m),
+           let cli = SpeechModels.transcribeCli() {
+            return LocalEngine(cli: cli, model: file, name: m.title, transcribeCpp: true, takesLanguage: m.takesLanguage)
+        }
+        guard let w = locateWhisperCpp() else { return nil }
+        return LocalEngine(cli: w.cli, model: w.model, name: "whisper.cpp", transcribeCpp: false, takesLanguage: true)
+    }
+
+    func locateWhisperCpp() -> (cli: String, model: String)? {
         let s = Settings.shared
         let fm = FileManager.default
         // Standalone builds (macbook/build_client.sh) ship whisper-cli and the model inside the
@@ -45,12 +64,23 @@ final class LocalWhisper {
 
     var isAvailable: Bool { locate() != nil }
 
-    func transcribe(samples: [Int16], language: String, hint: String,
+    /// First run after a reboot compiles the Metal kernels (~4 s on M4). Run 0.5 s of silence in
+    /// the background at launch / after switching models so the first dictation does not pay it.
+    func warmUp() {
+        guard let e = locate(), e.transcribeCpp else { return }
+        let t0 = Date()
+        transcribe(samples: [Int16](repeating: 0, count: 8000), language: Settings.shared.language, hint: "") { _ in
+            Log.write("local warm-up: \(e.name) \(String(format: "%.2f", Date().timeIntervalSince(t0)))s")
+        }
+    }
+
+    func transcribe(samples: [Int16], language: String, hint: String, modelID: String? = nil,
                     completion: @escaping (Result<String, LocalWhisperError>) -> Void) {
-        guard let (cli, model) = locate() else {
+        guard let engine = locate(modelID: modelID) else {
             completion(.failure(.notInstalled))
             return
         }
+        let cli = engine.cli, model = engine.model
         queue.async {
             let tmp = FileManager.default.temporaryDirectory
                 .appendingPathComponent("wdl-\(UUID().uuidString).wav")
@@ -63,8 +93,19 @@ final class LocalWhisper {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: cli)
             let threads = min(8, max(2, ProcessInfo.processInfo.activeProcessorCount))
-            var args = ["-m", model, "-f", tmp.path, "-l", language, "-nt", "-np", "-t", "\(threads)"]
-            if !hint.isEmpty { args += ["--prompt", hint] }
+            let outFile = tmp.deletingPathExtension().appendingPathExtension("txt")
+            defer { try? FileManager.default.removeItem(at: outFile) }
+            var args: [String]
+            if engine.transcribeCpp {
+                // transcribe-cli prints diagnostics on stdout; the clean text goes to -o.
+                args = ["-q", "-m", model, "--timestamps", "none", "--threads", "\(threads)", "-o", outFile.path]
+                if engine.takesLanguage && language != "auto" { args += ["-l", language] }
+                if engine.takesLanguage && !hint.isEmpty { args += ["--initial-prompt", hint] }
+                args.append(tmp.path)
+            } else {
+                args = ["-m", model, "-f", tmp.path, "-l", language, "-nt", "-np", "-t", "\(threads)"]
+                if !hint.isEmpty { args += ["--prompt", hint] }
+            }
             p.arguments = args
             let out = Pipe()
             let err = Pipe()
@@ -92,7 +133,9 @@ final class LocalWhisper {
                 completion(.failure(.failed(msg)))
                 return
             }
-            let text = (String(data: data, encoding: .utf8) ?? "")
+            let raw = engine.transcribeCpp ? ((try? String(contentsOf: outFile, encoding: .utf8)) ?? "")
+                                           : (String(data: data, encoding: .utf8) ?? "")
+            let text = raw
                 .components(separatedBy: .newlines)
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty && !($0.hasPrefix("[") && $0.hasSuffix("]")) }

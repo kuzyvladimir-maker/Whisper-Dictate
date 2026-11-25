@@ -53,3 +53,6 @@ dictionaries.cache/
 
 # Client build workdir (macbook/build_client.sh)
 build-client/
+
+# transcribe.cpp source (cloned by install.sh / for builds)
+vendor/transcribe.cpp/

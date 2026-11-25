@@ -5,7 +5,8 @@
 #
 # или из клона репозитория:   bash macbook/install.sh [--with-local]
 #
-#   --with-local   ещё и локальный фолбэк: whisper.cpp + модель small (~470 МБ)
+#   --with-local   ещё и локальный движок: whisper.cpp + модель small (~470 МБ) и transcribe.cpp
+#                  (GigaAM v3, Parakeet — модель выбирается и скачивается в меню)
 #
 # Что делает: собирает приложение из исходников (нужны Xcode Command Line Tools),
 # кладёт его в ~/Applications, включает автозапуск, создаёт ~/.config/whisper-dictate/.
@@ -204,6 +205,42 @@ install_local() {
     mv "$model.part" "$model"
   fi
   say "Локальный фолбэк готов: whisper.cpp + small."
+  install_transcribe "$dir"
+}
+
+# transcribe.cpp (MIT): GigaAM v3, Parakeet, Whisper GGUF — модели выбираются и скачиваются
+# в меню «Локальная модель». Собирается из исходников под этот Mac, как само приложение.
+install_transcribe() {
+  local dir="$1"
+  local tag="v0.4.2"
+  if [ -x "$dir/bin/transcribe-cli" ] && [ "$(cat "$dir/bin/transcribe-cli.version" 2>/dev/null)" = "$tag" ]; then
+    say "transcribe.cpp $tag уже установлен."
+    return 0
+  fi
+  if ! command -v cmake >/dev/null 2>&1; then
+    if command -v brew >/dev/null 2>&1; then
+      brew install cmake
+    else
+      say "Для transcribe.cpp нужен cmake (Homebrew: brew install cmake). Пропускаю."
+      return 0
+    fi
+  fi
+  say "Собираю transcribe.cpp $tag (GigaAM, Parakeet)..."
+  local ttmp
+  ttmp="$(mktemp -d)"
+  local metal=ON
+  [ "$(uname -m)" = "x86_64" ] && metal=OFF
+  if git -c advice.detachedHead=false clone -q --depth 1 --branch "$tag" https://github.com/handy-computer/transcribe.cpp.git "$ttmp/src" \
+     && cmake -S "$ttmp/src" -B "$ttmp/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+          -DGGML_METAL="$metal" -DCMAKE_OSX_DEPLOYMENT_TARGET="$(sw_vers -productVersion | cut -d. -f1).0" >/dev/null \
+     && cmake --build "$ttmp/build" --config Release -j"$(sysctl -n hw.ncpu)" --target transcribe-cli >/dev/null 2>&1; then
+    cp "$ttmp/build/bin/transcribe-cli" "$dir/bin/transcribe-cli"
+    echo "$tag" > "$dir/bin/transcribe-cli.version"
+    say "transcribe.cpp готов. Модель выберите в меню значка → «Локальная модель» (для русского — GigaAM v3)."
+  else
+    say "Не удалось собрать transcribe.cpp, остаётся whisper.cpp."
+  fi
+  rm -rf "$ttmp"
 }
 
 say() { printf '%s\n' "$1"; }

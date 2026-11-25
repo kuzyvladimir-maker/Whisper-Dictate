@@ -75,6 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if gemini.keyCount == 0 && !FileManager.default.fileExists(atPath: Paths.envFile.path) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.enterKey(firstRun: true) }
         }
+        if settings.localOnly || gemini.keyCount == 0 { local.warmUp() }
         Log.write("started: keys=\(gemini.keyCount) models=\(settings.fastModel)/\(settings.model) local=\(local.isAvailable) "
                   + "hotkey=\(settings.hotkey.rawValue) arch=\(machineArch())")
     }
@@ -331,7 +332,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard token == self.session, self.state == .processing else { return }
                 switch result {
                 case .success(let text):
-                    let engine = reason == nil ? "whisper.cpp" : "whisper.cpp (фолбэк)"
+                    let name = self.local.locate()?.name ?? "локально"
+                    let engine = reason == nil ? name : "\(name) (фолбэк)"
                     self.deliver(text, mode: self.settings.mode, released: released, seconds: seconds, engine: engine)
                     if let reason = reason { self.note("Gemini недоступен (\(reason)) — текст без причёсывания") }
                 case .failure(let e):
@@ -481,13 +483,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(info(status))
         if settings.localOnly {
-            menu.addItem(info(local.isAvailable ? "Только локально · whisper.cpp" : "⚠️ Только локально, но whisper.cpp не установлен"))
-        } else if gemini.keyCount == 0 && local.isAvailable {
-            menu.addItem(info("Локально · whisper.cpp (ключ Gemini не задан)"))
+            menu.addItem(info(local.locate().map { "Только локально · \($0.name)" } ?? "⚠️ Только локально, но локальная модель не установлена"))
+        } else if gemini.keyCount == 0, let e = local.locate() {
+            menu.addItem(info("Локально · \(e.name) (ключ Gemini не задан)"))
         } else if gemini.keyCount == 0 {
             menu.addItem(info("⚠️ Нет ключа Gemini (~/.config/whisper-dictate/env)"))
         } else {
             menu.addItem(info("Gemini · \(settings.fastModel) / \(settings.model) · ключей: \(gemini.keyCount)"))
+        }
+        if let m = ModelDownloader.shared.current {
+            menu.addItem(info(String(format: "Скачиваю %@… %.0f%%", m.title, ModelDownloader.shared.progress * 100)))
         }
         if !lastInfo.isEmpty { menu.addItem(info("Последняя: \(lastInfo)")) }
         if let f = flash { menu.addItem(info("⚠️ \(f)")) }
@@ -521,6 +526,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let localItem = item("Только локально (без Google)", #selector(toggleLocalOnly))
         localItem.state = settings.localOnly ? .on : .off
         menu.addItem(localItem)
+        menu.addItem(localModelMenu())
         let soundItem = item("Звуки", #selector(toggleSounds))
         soundItem.state = settings.sounds ? .on : .off
         menu.addItem(soundItem)
@@ -579,11 +585,100 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateIcon()
     }
 
+    // MARK: - Local models
+
+    private func localModelMenu() -> NSMenuItem {
+        let current = local.locate()
+        let top = NSMenuItem(title: "Локальная модель: \(current?.name ?? "нет")", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        let hasWhisper = local.locateWhisperCpp() != nil
+        let w = item("whisper.cpp small" + (hasWhisper ? "" : " (не установлен)"), #selector(selectLocalModel(_:)))
+        w.representedObject = ""
+        w.state = settings.localModel.isEmpty ? .on : .off
+        w.isEnabled = hasWhisper
+        sub.addItem(w)
+        sub.addItem(.separator())
+        let engineOK = SpeechModels.transcribeCli() != nil
+        if !engineOK { sub.addItem(info("Нужен transcribe-cli (bash install.sh --with-local)")) }
+        let downloading = ModelDownloader.shared.current
+        for m in SpeechModels.all {
+            var title = "\(m.title) — \(m.note) · ошибок \(String(format: "%.1f", m.werRu))%"
+            if downloading?.id == m.id {
+                title += String(format: " · скачиваю %.0f%% (нажмите, чтобы отменить)", ModelDownloader.shared.progress * 100)
+            } else if SpeechModels.file(for: m) == nil {
+                title += " · скачать \(m.sizeText)"
+            }
+            let it = item(title, #selector(selectLocalModel(_:)))
+            it.representedObject = m.id
+            it.state = settings.localModel == m.id ? .on : .off
+            it.isEnabled = engineOK && (downloading == nil || downloading?.id == m.id)
+            sub.addItem(it)
+        }
+        sub.addItem(.separator())
+        sub.addItem(info("Ошибки — % слов на русском (FLEURS). Аудио не покидает Mac."))
+        sub.addItem(item("Папка моделей…", #selector(openModelsDir)))
+        top.submenu = sub
+        return top
+    }
+
+    @objc private func selectLocalModel(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        guard !id.isEmpty, let m = SpeechModels.model(id: id) else {
+            settings.localModel = ""
+            settings.save()
+            updateIcon()
+            return
+        }
+        if ModelDownloader.shared.current?.id == id {
+            ModelDownloader.shared.cancel()
+            return
+        }
+        if SpeechModels.file(for: m) != nil {
+            useLocalModel(m)
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "Скачать \(m.title)?"
+        a.informativeText = "\(m.note). Файл \(m.sizeText) с huggingface.co/\(m.repo), проверяется по SHA-256. "
+            + "Сохранится в \(SpeechModels.dir.path). Прогресс виден в меню."
+        a.addButton(withTitle: "Скачать")
+        a.addButton(withTitle: "Отмена")
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        ModelDownloader.shared.start(m) { [weak self] result in
+            guard let self = self else { return }
+            switch result {
+            case .success:
+                Log.write("model downloaded: \(m.id)")
+                self.useLocalModel(m)
+            case .failure(let e):
+                Log.write("model download failed: \(m.id) \(e.localizedDescription)")
+                if (e as NSError).code != NSURLErrorCancelled {
+                    self.alert("Не удалось скачать \(m.title)", e.localizedDescription)
+                }
+            }
+            self.updateIcon()
+        }
+    }
+
+    private func useLocalModel(_ m: SpeechModel) {
+        settings.localModel = m.id
+        settings.save()
+        note("Локальная модель: \(m.title)")
+        local.warmUp()
+        updateIcon()
+    }
+
+    @objc private func openModelsDir() {
+        try? FileManager.default.createDirectory(at: SpeechModels.dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(SpeechModels.dir)
+    }
+
     @objc private func toggleLocalOnly() {
         if !settings.localOnly && !local.isAvailable {
-            alert("Локальный движок не установлен",
-                  "Установите whisper.cpp и модель small (~470 МБ):\n\nbash install.sh --with-local\n\n"
-                  + "Без него режим «только локально» работать не будет.")
+            alert("Локальная модель не выбрана",
+                  "Выберите и скачайте модель в меню «Локальная модель» (рекомендуется GigaAM v3 для русского) "
+                  + "или установите whisper.cpp: bash install.sh --with-local")
             return
         }
         settings.localOnly.toggle()

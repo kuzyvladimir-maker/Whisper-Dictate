@@ -3,7 +3,9 @@ import Cocoa
 
 // Command-line entry points (no menu bar):
 //   --bench [--model M] [--mode normal|email|code] [--format aac|wav] [--cold] file...
-//   --bench --local file...     same through whisper.cpp
+//   --bench --local [--local-model ID] file...   same through the local engine
+//   --local-models                                                    local models and their status
+//   --download-model ID                                               download + SHA-256 check
 //   --list-models                                                     models available to the key
 //   --selftest                                                        offline checks
 // The bench runs the same GeminiClient the app uses. Without --cold it warms the connection
@@ -16,6 +18,7 @@ enum CLI {
         var mode = DictationMode.normal
         var cold = false
         var useLocal = false
+        var localModel: String?
         var format = Settings.shared.audioFormat
         var opts = BenchOptions()
         var command = ""
@@ -32,6 +35,14 @@ enum CLI {
                 if i < args.count, let m = DictationMode(rawValue: args[i]) { mode = m }
             case "--cold": cold = true
             case "--local": useLocal = true
+            case "--local-model":
+                i += 1
+                if i < args.count { localModel = args[i]; useLocal = true }
+            case "--local-models": command = a
+            case "--download-model":
+                command = a
+                i += 1
+                if i < args.count { localModel = args[i] }
             case "--format":
                 i += 1
                 if i < args.count { format = args[i] }
@@ -56,7 +67,9 @@ enum CLI {
         case "--mic-test": return micTest()
         case "--aac-check": return aacCheck(files)
         case "--list-models": return listModels()
-        case "--bench" where useLocal: return benchLocal(files: files)
+        case "--local-models": return listLocalModels()
+        case "--download-model": return downloadModel(localModel ?? "")
+        case "--bench" where useLocal: return benchLocal(files: files, modelID: localModel)
         case "--bench": return bench(files: files, models: models, mode: mode, cold: cold, format: format, opts: opts)
         default:
             print("usage: WhisperDictateLite --bench [--model M] [--mode normal|email|code] [--cold] file...")
@@ -163,13 +176,47 @@ enum CLI {
         return 0
     }
 
-    private static func benchLocal(files: [String]) -> Int32 {
+    private static func downloadModel(_ id: String) -> Int32 {
+        guard let m = SpeechModels.model(id: id) else {
+            print("неизвестная модель: \(id). Есть: \(SpeechModels.all.map { $0.id }.joined(separator: ", "))")
+            return 2
+        }
+        if let f = SpeechModels.file(for: m) { print("уже есть: \(f)"); return 0 }
+        var outcome: Result<String, Error>?
+        var shown = -1
+        ModelDownloader.shared.start(m) { outcome = $0 }
+        while outcome == nil {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+            let pct = Int(ModelDownloader.shared.progress * 100)
+            if pct / 10 != shown / 10 { shown = pct; print("\(m.id): \(pct)%") }
+        }
+        switch outcome! {
+        case .success(let path): print("готово, SHA-256 совпала: \(path)"); return 0
+        case .failure(let e): print("ошибка: \(e.localizedDescription)"); return 1
+        }
+    }
+
+    private static func listLocalModels() -> Int32 {
+        print("transcribe-cli: \(SpeechModels.transcribeCli() ?? "не найден")")
+        print("whisper.cpp: \(LocalWhisper().locateWhisperCpp().map { "\($0.cli) + \(($0.model as NSString).lastPathComponent)" } ?? "не установлен")")
+        for m in SpeechModels.all {
+            let mark = Settings.shared.localModel == m.id ? "*" : " "
+            print("\(mark) \(m.id)\t\(m.title)\tru WER \(m.werRu)%\t\(m.sizeText)\t\(SpeechModels.file(for: m) ?? "не скачана")")
+        }
+        return 0
+    }
+
+    private static func benchLocal(files: [String], modelID: String?) -> Int32 {
         let local = LocalWhisper()
-        guard let found = local.locate() else {
+        if let id = modelID, let m = SpeechModels.model(id: id), SpeechModels.file(for: m) == nil {
+            print("модель \(id) не скачана")
+            return 2
+        }
+        guard let found = local.locate(modelID: modelID) else {
             print(LocalWhisperError.notInstalled.localizedDescription)
             return 2
         }
-        print("arch=\(machineArch()) whisper.cpp=\(found.cli) model=\((found.model as NSString).lastPathComponent)")
+        print("arch=\(machineArch()) engine=\(found.name) cli=\(found.cli) model=\((found.model as NSString).lastPathComponent)")
         UserDictionary.shared.refresh()
         let hint = Prompts.whisperHint(dictionary: UserDictionary.shared.entries(for: nil))
         for path in files {
@@ -178,7 +225,7 @@ enum CLI {
             let t0 = Date()
             let done = DispatchSemaphore(value: 0)
             var line = ""
-            local.transcribe(samples: samples, language: Settings.shared.language, hint: hint) { r in
+            local.transcribe(samples: samples, language: Settings.shared.language, hint: hint, modelID: modelID) { r in
                 switch r {
                 case .success(let text):
                     line = String(format: "%@\taudio %.1fs\t→ %.2fs\n   %@", url.lastPathComponent,
@@ -330,7 +377,7 @@ enum CLI {
         let keys = Env.loadKeys()
         check("gemini keys", !keys.isEmpty, keys.isEmpty ? "нет (\(Paths.envFile.path))" : "найдено: \(keys.count)")
         let local = LocalWhisper().locate()
-        print("info whisper.cpp fallback: \(local.map { "\($0.cli) + \(($0.model as NSString).lastPathComponent)" } ?? "не установлен")")
+        print("info local engine: \(local.map { "\($0.name): \($0.cli) + \(($0.model as NSString).lastPathComponent)" } ?? "не установлен")")
         print("info accessibility granted: \(AXIsProcessTrusted())")
         let mic: String
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
