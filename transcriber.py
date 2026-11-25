@@ -107,11 +107,54 @@ def _has_repetition_loop(text: str) -> bool:
     return _collapse_repetition(text) != text
 
 
+_HESITATION = re.compile(
+    r"(?<![\w-])(?:э(?:-?э)*|а(?:-а)+|м(?:-?м)+|эм+|хм+|ммм+)(?![\w-])[,.]?\s*", re.IGNORECASE)
+# Sentence-initial filler: "Ну," "Ну вот," "Короче," "Так вот," "Вот," (comma required for
+# "вот": "Вот так выглядит" is meaningful). Plain "Ну " at a sentence start is a filler too.
+_LEAD_FILLER = re.compile(
+    r"(^|[.!?…]\s+)(?:(?:ну\s+вот|так\s+вот|ну\s+короче|ну\s+то\s+есть|ну\s+это|вот|короче|значит|ну)\s*,\s*|ну\s+)+",
+    re.IGNORECASE)
+# Parenthetical filler between commas: "у нас, ну, принцип" -> "у нас, принцип".
+_MID_FILLER = re.compile(
+    r",\s*(?:ну\s+вот|ну|вот|короче|как\s+бы|типа|там|это\s+самое|так\s+сказать|значит)\s*,", re.IGNORECASE)
+# Trailing filler before the end of a sentence: "сделал, вот." -> "сделал."
+_TAIL_FILLER = re.compile(r"(?<=[^\s,.!?…])[,\s]+(?:ну\s+вот|вот|ну|короче|там)\s*([.!?…])", re.IGNORECASE)
+# A whole sentence that is only a filler: "...заказов. Вот." -> "...заказов."
+_FILLER_SENTENCE = re.compile(r"(^|(?<=[.!?…]))\s*(?:ну\s+вот|вот|ну|короче|так)\s*[.!?…]+", re.IGNORECASE)
+
+
+def strip_fillers(text: str) -> str:
+    """Conservative local removal of hesitations and filler words.
+
+    GigaAM transcribes verbatim ("ну", "вот", "э-э") where whisper silently dropped them;
+    Gemini cleanup removes them too, but it is skipped for short phrases and sometimes
+    times out. Only unambiguous positions are touched; meaningful "вот"/"там" stay."""
+    if not text:
+        return text
+    t = _HESITATION.sub("", text)
+    prev = None
+    while prev != t:
+        prev = t
+        t = _FILLER_SENTENCE.sub("", t)
+        t = _LEAD_FILLER.sub(lambda m: m.group(1), t)
+        t = _MID_FILLER.sub(" ", t)
+        t = _TAIL_FILLER.sub(r"\1", t)
+    t = re.sub(r"\s+([,.!?…])", r"\1", t)
+    t = re.sub(r",\s*([.!?…])", r"\1", t)
+    t = re.sub(r",{2,}", ",", t)
+    t = re.sub(r"^\s*[,.]\s*", "", t)
+    t = re.sub(r"\s{2,}", " ", t).strip()
+    # Capitalise sentence starts that lost their first word.
+    t = re.sub(r"(^|[.!?…]\s+)([a-zа-яё])", lambda m: m.group(1) + m.group(2).upper(), t)
+    return t
+
+
 class Transcriber:
-    def __init__(self, server, smart_cleanup: bool = True, vocabulary=None) -> None:
+    def __init__(self, server, smart_cleanup: bool = True, vocabulary=None, fillers: bool = False) -> None:
         self.server = server
         self.smart_cleanup = smart_cleanup
         self.vocabulary = vocabulary
+        self.fillers = fillers
 
     def transcribe(self, audio_path, context: str | None = None) -> str:
         return self.transcribe_result(audio_path, context=context).text
@@ -161,6 +204,8 @@ class Transcriber:
             warnings.append("non_speech_transcript_suppressed")
         if _has_repetition_loop(text):
             warnings.append("possible_repetition_loop")
+        if self.fillers:
+            text = strip_fillers(text)
         if self.vocabulary is not None:
             text = self.vocabulary.apply(text, context=context)
         return TranscriptionResult(

@@ -364,6 +364,7 @@ class WhisperDictateApp(rumps.App):
             server=self.whisper_server,
             smart_cleanup=bool(self.config.get("smart_cleanup", True)),
             vocabulary=self.vocabulary,
+            fillers=bool(self.config.get("strip_fillers", True)),
         )
         self.clipboard = ClipboardPaste()
         self.control_server = ControlServer(
