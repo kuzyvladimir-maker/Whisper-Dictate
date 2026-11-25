@@ -49,6 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSApp.terminate(nil)
             return
         }
+        EditMenu.install()
         reload()
         loadSounds()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)

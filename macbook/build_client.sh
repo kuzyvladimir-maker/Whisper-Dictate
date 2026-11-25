@@ -16,7 +16,7 @@ WHISPER_SRC="$ROOT/vendor/whisper.cpp"
 WHISPER_BUILD="$WORK/whisper"
 MODEL="$WORK/model/ggml-small.bin"
 MODEL_SHA="1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b"
-VERSION="$(sed -n 's/^VERSION="\(.*\)"/\1/p' "$HERE/build.sh")"
+VERSION="${WDL_VERSION:-0.1.1}"   # client build version (build.sh default stays for our install)
 APP_NAME="Whisper Dictate Lite.app"
 STAGE="$WORK/stage"
 APP="$STAGE/$APP_NAME"
@@ -45,7 +45,7 @@ echo "$MODEL_SHA  $MODEL" | shasum -a 256 -c -
 echo "== app (ad-hoc)"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
-WDL_SIGN_IDENTITY=- bash "$HERE/build.sh" "$APP" >/dev/null
+WDL_VERSION="$VERSION" WDL_SIGN_IDENTITY=- bash "$HERE/build.sh" "$APP" >/dev/null
 cp "$HERE/dictionary.client.example.txt" "$APP/Contents/Resources/dictionary.example.txt"
 mkdir -p "$APP/Contents/Resources/whisper"
 cp "$WHISPER_BUILD/bin/whisper-cli" "$APP/Contents/Resources/whisper/"
