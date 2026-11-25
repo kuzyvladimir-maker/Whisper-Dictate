@@ -54,6 +54,7 @@ tracked `config.json` as the reproducible default.
 - `persistent_server` — keep one model-loaded worker for lower latency.
 - `vad`, `vad_min_duration_seconds` — use Silero VAD only for longer recordings.
 - `keep_recordings`, `keep_transcripts` — local retention limits (`0` keeps everything).
+- `local_model` — fast ASR through transcribe.cpp instead of whisper (`gigaam-v3-e2e-rnnt` recommended for Russian, also `gigaam-v3-e2e-ctc`, `parakeet-ultra`, `parakeet-tdt-0.6b-v3`). Needs `~/.local/share/whisper-dictate/bin/transcribe-cli` and the GGUF model in `~/.local/share/whisper-dictate/models/` (or T3 Code's `~/.t3/userdata/speech/models/`). Whisper stays loaded as the fallback. Empty = whisper only.
 
 The global correction dictionary is `dictionary.txt`. Per-application dictionaries
 live in `dictionaries/<bundle-id>.txt`; use the menu-bar command to create one for

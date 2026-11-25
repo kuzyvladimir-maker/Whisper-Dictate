@@ -342,6 +342,16 @@ class WhisperDictateApp(rumps.App):
             chunk_min_seconds=float(self.config.get("chunk_min_seconds", 40)),
             chunk_max_seconds=float(self.config.get("chunk_max_seconds", 75)),
         )
+        local_model = str(self.config.get("local_model", "") or "")
+        if local_model:
+            from transcribe_engine import TranscribeCppEngine, find_cli, find_model
+            t_cli = find_cli(str(self.config.get("transcribe_cli", "") or ""))
+            t_model = find_model(local_model)
+            if t_cli and t_model:
+                self.whisper_server = TranscribeCppEngine(t_cli, t_model, local_model, fallback=self.whisper_server)
+                log(f"ASR engine: transcribe.cpp {local_model} (fallback whisper)")
+            else:
+                log(f"ASR engine: {local_model} not available (cli={t_cli}, model={t_model}); using whisper")
         threading.Thread(target=self._start_server_async, daemon=True).start()
         atexit.register(self.whisper_server.stop)
         for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
