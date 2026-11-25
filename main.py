@@ -1229,6 +1229,7 @@ class WhisperDictateApp(rumps.App):
                 self.live_chunker = None
                 self.recorder.stop(audio_path)
                 t_asr = time.monotonic()
+                t_clean = t_clean_end = None
                 result = None
                 if chunker is not None:
                     live = chunker.finish()
@@ -1247,15 +1248,18 @@ class WhisperDictateApp(rumps.App):
                 text = result.text
                 log(
                     f"ASR: {round(result.duration or 0)}s audio -> {len(text)} chars "
-                    f"in {time.monotonic() - t_asr:.1f}s ({result.backend})"
+                    f"in {time.monotonic() - t_asr:.2f}s ({result.backend})"
                 )
+                t_asr_end = time.monotonic()
                 self._save_transcript(result, audio_path.name, context=context)
+                t_saved = time.monotonic()
                 if text and self.cleaner.backend != "off":
                     # Сырой текст уже сохранён в transcripts + история аудио —
                     # чистка может только улучшить то, что уходит в буфер.
                     self._set_status("processing", "✨", "Полирую текст...")
                     t_clean = time.monotonic()
                     cleaned, used = self.cleaner.clean(text, context=context)
+                    t_clean_end = time.monotonic()
                     if used is not None:
                         text = cleaned
                         model = f" {self.cleaner.last_model}" if used == "gemini" else ""
@@ -1276,7 +1280,16 @@ class WhisperDictateApp(rumps.App):
                         )
                     else:
                         self.clipboard.copy(text)
-                    log(f"release->paste: {time.monotonic() - t_release:.1f}s")
+                    t_end = time.monotonic()
+                    log(f"release->paste: {t_end - t_release:.1f}s")
+                    # Per-stage breakdown: stop = tail capture + WAV write; save = transcripts;
+                    # clean = Gemini; paste = clipboard + Cmd+V.
+                    clean_s = (t_clean_end - t_clean) if t_clean and t_clean_end else 0.0
+                    log(
+                        f"timing: stop {t_asr - t_release:.2f} | asr {t_asr_end - t_asr:.2f} "
+                        f"| save {t_saved - t_asr_end:.2f} | clean {clean_s:.2f} "
+                        f"| paste {t_end - (t_clean_end or t_saved):.2f} | total {t_end - t_release:.2f}"
+                    )
                     self._update_last_item(text)
                     ok = True
                 else:
