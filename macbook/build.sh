@@ -72,7 +72,7 @@ if [ -z "$SIGN_ID" ] && security find-identity -v -p codesigning 2>/dev/null \
 fi
 if [ -n "$SIGN_ID" ]; then
   codesign --force --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$OUT" >/dev/null
-  echo "Подпись: устойчивая identity «$SIGN_ID» (сохранение разрешений нужно проверить на целевом Mac)."
+  echo "Подпись: устойчивая identity «${SIGN_ID}» (сохранение разрешений нужно проверить на целевом Mac)."
 else
   codesign --force --sign - --identifier "$BUNDLE_ID" "$OUT" >/dev/null
   echo "Подпись: ad-hoc (разрешения слетят при обновлении; см. make-signing-identity.sh)."

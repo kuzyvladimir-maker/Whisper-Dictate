@@ -277,15 +277,15 @@ enum CLI {
             check("aac encode", false)
         }
 
-        let dict = UserDictionary.parse("# c\nSalutem\nвику | вико = Veeqo\n\nстил фрозен = Still Frozen\n= Michael\n")
-        check("dictionary parse (iMac format)", dict.count == 4 && dict[1].variants == ["вику", "вико"]
-              && dict[1].term == "Veeqo" && dict[2].term == "Still Frozen" && dict[3].term == "Michael")
+        let dict = UserDictionary.parse("# c\nContoso\nфабрик | фабрек = Fabrikam\n\nнорт винд = Northwind\n= Alex\n")
+        check("dictionary parse (iMac format)", dict.count == 4 && dict[1].variants == ["фабрик", "фабрек"]
+              && dict[1].term == "Fabrikam" && dict[2].term == "Northwind" && dict[3].term == "Alex")
         let sys = Prompts.system(mode: .code, dictionary: dict)
-        check("prompt has dictionary", sys.contains("Veeqo (может прозвучать как: вику, вико)"))
-        check("dictionary replacements", UserDictionary.apply("Проверь вику и стил   фрозен, но не викунья", entries: dict)
-              == "Проверь Veeqo и Still Frozen, но не викунья")
-        check("legacy Lite format converted", UserDictionary.convertLegacy("# Whisper Dictate Lite\nVeeqo = вику, вико\nSalutem")
-              == "# Whisper Dictate Lite\nвику | вико = Veeqo\nSalutem")
+        check("prompt has dictionary", sys.contains("Fabrikam (может прозвучать как: фабрик, фабрек)"))
+        check("dictionary replacements", UserDictionary.apply("Проверь фабрик и норт   винд, но не фабрика", entries: dict)
+              == "Проверь Fabrikam и Northwind, но не фабрика")
+        check("legacy Lite format converted", UserDictionary.convertLegacy("# Whisper Dictate Lite\nFabrikam = фабрик, фабрек\nContoso")
+              == "# Whisper Dictate Lite\nфабрик | фабрек = Fabrikam\nContoso")
         check("clean quotes", Prompts.clean("«Привет»", mode: .normal) == "Привет")
         check("clean fence", Prompts.clean("```\nhello\n```", mode: .normal) == "hello")
         check("clean silence", Prompts.clean("(тишина)", mode: .normal) == "")

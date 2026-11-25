@@ -69,6 +69,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         ensureHotkey(prompt: true)
         updateIcon()
+        // First run of a fresh install (no env file at all): offer to enter a Gemini key.
+        // An existing setup always has the env file, so it never sees this.
+        if gemini.keyCount == 0 && !FileManager.default.fileExists(atPath: Paths.envFile.path) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.enterKey(firstRun: true) }
+        }
         Log.write("started: keys=\(gemini.keyCount) models=\(settings.fastModel)/\(settings.model) local=\(local.isAvailable) "
                   + "hotkey=\(settings.hotkey.rawValue) arch=\(machineArch())")
     }
@@ -476,6 +481,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(info(status))
         if settings.localOnly {
             menu.addItem(info(local.isAvailable ? "Только локально · whisper.cpp" : "⚠️ Только локально, но whisper.cpp не установлен"))
+        } else if gemini.keyCount == 0 && local.isAvailable {
+            menu.addItem(info("Локально · whisper.cpp (ключ Gemini не задан)"))
         } else if gemini.keyCount == 0 {
             menu.addItem(info("⚠️ Нет ключа Gemini (~/.config/whisper-dictate/env)"))
         } else {
@@ -531,6 +538,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(item("Папка настроек…", #selector(openConfigDir)))
         menu.addItem(item("Папка записей…", #selector(openRecordings)))
+        menu.addItem(item(gemini.keyCount == 0 ? "Ввести ключ Gemini…" : "Ключ Gemini…", #selector(enterKeyMenu)))
         menu.addItem(item("Перечитать ключи и словарь", #selector(reloadAll)))
         menu.addItem(item("Журнал…", #selector(openLog)))
         menu.addItem(.separator())
@@ -659,6 +667,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotkey.choice = settings.hotkey
         note("Ключей: \(gemini.keyCount), слов в словаре: \(dictionary.count)")
         Log.write("reloaded: keys=\(gemini.keyCount) dictionary=\(dictionary.count)")
+    }
+
+    @objc private func enterKeyMenu() { enterKey(firstRun: false) }
+
+    /// Writes GEMINI_API_KEY to ~/.config/whisper-dictate/env (0600). Empty input removes the key,
+    /// which leaves only the local whisper.cpp engine. Cancel changes nothing.
+    private func enterKey(firstRun: Bool) {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = firstRun ? "Whisper Dictate Lite: ключ Gemini" : "Ключ Gemini"
+        a.informativeText = (firstRun ? "Ключ не задан. Без него диктовка работает локально (whisper.cpp, без облака, без причёсывания текста).\n\n" : "")
+            + "Вставьте ключ Google Gemini API (aistudio.google.com → Get API key). Несколько ключей — через запятую. "
+            + "Ключ хранится только на этом Mac: ~/.config/whisper-dictate/env (права 600).\n\n"
+            + "Пустое поле — удалить ключ и работать только локально."
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+        field.placeholderString = gemini.keyCount > 0 ? "задано ключей: \(gemini.keyCount)" : "AIza…"
+        a.accessoryView = field
+        a.addButton(withTitle: "Сохранить")
+        a.addButton(withTitle: firstRun ? "Работать локально" : "Отмена")
+        a.window.initialFirstResponder = field
+        let saved = a.runModal() == .alertFirstButtonReturn
+        let value = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: CharacterSet(charactersIn: " \t\r\n\"'")).joined()
+        if !saved {
+            // Remember the choice so the first-run prompt does not come back on every launch.
+            if firstRun { writeEnv("") }
+            return
+        }
+        if !value.isEmpty && !value.contains(where: { $0.isLetter || $0.isNumber }) { return }
+        writeEnv(value)
+        reload()
+        if !settings.localOnly && gemini.keyCount > 0 { gemini.warmUp() }
+        note(gemini.keyCount > 0 ? "Ключей Gemini: \(gemini.keyCount)" : "Ключ удалён · только локально")
+        Log.write("key entered: keys=\(gemini.keyCount)")
+        updateIcon()
+    }
+
+    private func writeEnv(_ keys: String) {
+        let text = "# Whisper Dictate Lite: ключи Gemini (через запятую). Не пересылать.\nGEMINI_API_KEY=\(keys)\n"
+        do {
+            try FileManager.default.createDirectory(at: Paths.configDir, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            FileManager.default.createFile(atPath: Paths.envFile.path, contents: nil, attributes: [.posixPermissions: 0o600])
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Paths.envFile.path)
+            try Data(text.utf8).write(to: Paths.envFile)
+        } catch {
+            Log.write("env write failed: \(error.localizedDescription)")
+            alert("Не удалось сохранить ключ", error.localizedDescription)
+        }
     }
 
     @objc private func openLog() {

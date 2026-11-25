@@ -50,3 +50,6 @@ transcripts*
 dictionary.cache.txt
 *.cache.txt
 dictionaries.cache/
+
+# Client build workdir (macbook/build_client.sh)
+build-client/

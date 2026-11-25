@@ -23,14 +23,19 @@ final class LocalWhisper {
     func locate() -> (cli: String, model: String)? {
         let s = Settings.shared
         let fm = FileManager.default
+        // Standalone builds (macbook/build_client.sh) ship whisper-cli and the model inside the
+        // bundle: Contents/Resources/whisper/. They go last, so an existing install is unaffected.
+        let bundled = Bundle.main.resourceURL?.appendingPathComponent("whisper", isDirectory: true)
         let cliCandidates = [s.whisperCli,
                              Paths.localDir.appendingPathComponent("bin/whisper-cli").path,
                              "/usr/local/bin/whisper-cli",
-                             "/opt/homebrew/bin/whisper-cli"]
+                             "/opt/homebrew/bin/whisper-cli",
+                             bundled?.appendingPathComponent("whisper-cli").path ?? ""]
         let modelCandidates = [s.whisperModel,
                                Paths.localDir.appendingPathComponent("ggml-small.bin").path,
                                Paths.localDir.appendingPathComponent("ggml-small-q5_1.bin").path,
-                               Paths.localDir.appendingPathComponent("ggml-base.bin").path]
+                               Paths.localDir.appendingPathComponent("ggml-base.bin").path,
+                               bundled?.appendingPathComponent("ggml-small.bin").path ?? ""]
         guard let cli = cliCandidates.first(where: { !$0.isEmpty && fm.isExecutableFile(atPath: $0) }),
               let model = modelCandidates.first(where: { !$0.isEmpty && fm.fileExists(atPath: $0) }) else {
             return nil
