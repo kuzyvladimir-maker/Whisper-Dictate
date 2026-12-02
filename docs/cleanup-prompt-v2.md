@@ -130,6 +130,8 @@
 Ниже — готовая замена для `TextCleaner._sane(raw, cleaned, terms=None)` (без внешних зависимостей, время работы < 1 мс):
 
 ```python
+from __future__ import annotations
+
 import re
 from difflib import SequenceMatcher
 
