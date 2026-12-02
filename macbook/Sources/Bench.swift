@@ -18,6 +18,8 @@ enum CLI {
         var mode = DictationMode.normal
         var cold = false
         var useLocal = false
+        var useServer = false
+        var skipCleanup = false
         var localModel: String?
         var format = Settings.shared.audioFormat
         var opts = BenchOptions()
@@ -26,7 +28,17 @@ enum CLI {
         while i < args.count {
             let a = args[i]
             switch a {
-            case "--bench", "--list-models", "--selftest", "--mic-test", "--aac-check": command = a
+            case "--bench", "--list-models", "--selftest", "--mic-test", "--aac-check", "--server-check": command = a
+            case "--configure-server-url":
+                guard args.count == 2, let url = Settings.parseServerURL(args[1]) else {
+                    print("Ожидается адрес HTTP(S) сервера без пути и параметров")
+                    return 2
+                }
+                do { try Settings.updateServerURL(url.absoluteString) } catch {
+                    print("Не удалось обновить lite.json")
+                    return 2
+                }
+                return 0
             case "--model":
                 i += 1
                 if i < args.count { models.append(args[i]) }
@@ -35,6 +47,8 @@ enum CLI {
                 if i < args.count, let m = DictationMode(rawValue: args[i]) { mode = m }
             case "--cold": cold = true
             case "--local": useLocal = true
+            case "--server": useServer = true
+            case "--no-cleanup": skipCleanup = true
             case "--local-model":
                 i += 1
                 if i < args.count { localModel = args[i]; useLocal = true }
@@ -69,11 +83,19 @@ enum CLI {
         case "--list-models": return listModels()
         case "--local-models": return listLocalModels()
         case "--download-model": return downloadModel(localModel ?? "")
+        case "--server-check": return serverCheck()
+        case "--bench" where useServer && useLocal:
+            print("Выберите один режим замера: --server или --local")
+            return 2
+        case "--bench" where useServer:
+            return benchServer(files: files, models: models, mode: mode, format: format,
+                               opts: opts, skipCleanup: skipCleanup)
         case "--bench" where useLocal: return benchLocal(files: files, modelID: localModel)
         case "--bench": return bench(files: files, models: models, mode: mode, cold: cold, format: format, opts: opts)
         default:
             print("usage: WhisperDictateLite --bench [--model M] [--mode normal|email|code] [--cold] file...")
             print("       WhisperDictateLite --list-models | --selftest")
+            print("       WhisperDictateLite --bench --server [--no-cleanup] [--quiet] file... | --server-check")
             return 2
         }
     }
@@ -87,6 +109,117 @@ enum CLI {
         let c = GeminiClient()
         c.setKeys(keys)
         return c
+    }
+
+    private static func serverClient(skipCleanup: Bool = false) -> DictationServer? {
+        let settings = Settings.shared
+        guard let url = Settings.parseServerURL(settings.serverURL) else {
+            print("server_url не задан или неверен")
+            return nil
+        }
+        guard let token = Env.loadServerToken() else {
+            print("Токен сервера отсутствует или неверен формат файла server.token")
+            return nil
+        }
+        return DictationServer(url: url, token: token, deadlineSeconds: settings.serverDeadlineSeconds,
+                               cleanup: settings.serverCleanup && !skipCleanup)
+    }
+
+    private static func serverCheck() -> Int32 {
+        guard let server = serverClient() else { return 2 }
+        do {
+            let health = try waitForCallback { server.health(completion: $0) }.get()
+            try waitForCallback { server.checkAuthorization(completion: $0) }.get()
+            print("ok · \(health.engine) · v\(health.version)")
+            return 0
+        } catch {
+            print("server failed: \(error.localizedDescription)")
+            return 1
+        }
+    }
+
+    private static func benchServer(files: [String], models: [String], mode: DictationMode, format: String,
+                                    opts: BenchOptions, skipCleanup: Bool) -> Int32 {
+        guard !files.isEmpty, let server = serverClient(skipCleanup: skipCleanup) else { return 2 }
+        let settings = Settings.shared
+        let gemini = GeminiClient()
+        gemini.setKeys(Env.loadKeys())
+        gemini.hedgeEnabled = opts.hedge
+        gemini.thinkingOverride = opts.thinking
+        let local = LocalWhisper()
+        let dictionary = UserDictionary.shared
+        var failed = false
+        for path in files.flatMap({ Array(repeating: $0, count: opts.repeats) }) {
+            let file = URL(fileURLWithPath: path)
+            guard let samples = try? Audio.load(file) else {
+                print("\(file.lastPathComponent): не читается")
+                failed = true
+                continue
+            }
+            let seconds = Double(samples.count) / Recorder.sampleRate
+            let peak = Audio.peak(samples)
+            let probeStarted = Date()
+            let health = waitForCallback { server.health(completion: $0) }
+            let probeSeconds = Date().timeIntervalSince(probeStarted)
+            let start = Date()
+            let upload = Audio.encodeForUpload(samples, format: format)
+            do {
+                _ = try health.get()
+                let dictation = try waitForCallback { done in
+                    server.dictate(audio: upload.data, mime: upload.mime, seconds: seconds, mode: mode,
+                                   app: nil, completion: done)
+                }.get()
+                print(dictation.timingLine)
+                let text = try dictation.response.deliveryText(mode: mode, peak: peak, seconds: seconds)
+                printBenchResult(file: file, start: start, engine: dictation.response.engineLabel, text: text, quiet: opts.quiet)
+            } catch {
+                if case .failure = health {
+                    print(String(format: "server failed: health — %@ (%.2fs), запасной путь", error.localizedDescription,
+                                 probeSeconds))
+                } else {
+                    print(String(format: "server failed: %@ (%.2fs), запасной путь", error.localizedDescription,
+                                 Date().timeIntervalSince(start)))
+                }
+                dictionary.refresh()
+                let entries = opts.dictionary ? dictionary.entries(for: nil) : []
+                let chain = models.isEmpty ? settings.models(mode: mode, seconds: seconds) : models
+                let geminiResult: Result<GeminiResult, GeminiError> = waitForCallback { done in
+                    gemini.transcribe(audio: upload.data, mimeType: upload.mime, audioSeconds: seconds,
+                                     system: Prompts.system(mode: mode, dictionary: entries), user: Prompts.user,
+                                     models: chain, completion: done)
+                }
+                switch geminiResult {
+                case .success(let result):
+                    let text = UserDictionary.apply(Prompts.clean(result.text, mode: mode), entries: entries)
+                    printBenchResult(file: file, start: start, engine: result.model, text: text, quiet: opts.quiet)
+                case .failure(let error) where error.allowsLocalFallback && settings.localFallback && local.isAvailable:
+                    let result = waitForCallback { done in
+                        local.transcribe(samples: samples, language: settings.language,
+                                         hint: Prompts.whisperHint(dictionary: entries), completion: done)
+                    }
+                    switch result {
+                    case .success(let text):
+                        printBenchResult(file: file, start: start, engine: local.locate()?.name ?? "локально",
+                                         text: UserDictionary.apply(text, entries: entries), quiet: opts.quiet)
+                    case .failure:
+                        print("\(file.lastPathComponent): ошибка локального движка")
+                        failed = true
+                    }
+                case .failure(let error):
+                    let reason: String
+                    if case .noKeys = error { reason = "нет ключа Gemini" } else { reason = "ошибка Gemini" }
+                    print("\(file.lastPathComponent): \(reason), запись не распознана")
+                    failed = true
+                }
+            }
+            if opts.pause > 0 { Thread.sleep(forTimeInterval: opts.pause) }
+        }
+        return failed ? 1 : 0
+    }
+
+    private static func printBenchResult(file: URL, start: Date, engine: String, text: String, quiet: Bool) {
+        print(String(format: "%@ → %.2fs · %@", file.lastPathComponent, Date().timeIntervalSince(start), engine))
+        if !quiet && !text.isEmpty { print(text) }
     }
 
     private static func listModels() -> Int32 {
@@ -373,9 +506,10 @@ enum CLI {
         _ = RecordingStore.save(clip, keep: 0, in: recDir)
         check("recording retention disabled", !RecordingStore.hasAny(in: recDir))
         for (name, passed) in SelftestURLProtocol.run() { check(name, passed) }
+        for (name, passed) in DictationServerSelftest.run(audio: wav) { check(name, passed) }
 
         let keys = Env.loadKeys()
-        check("gemini keys", !keys.isEmpty, keys.isEmpty ? "нет (\(Paths.envFile.path))" : "найдено: \(keys.count)")
+        print("info gemini keys: \(keys.count)")
         let local = LocalWhisper().locate()
         print("info local engine: \(local.map { "\($0.name): \($0.cli) + \(($0.model as NSString).lastPathComponent)" } ?? "не установлен")")
         print("info accessibility granted: \(AXIsProcessTrusted())")
@@ -387,6 +521,18 @@ enum CLI {
         default: mic = "ещё не спрашивали"
         }
         print("info microphone: \(mic)")
+        print(ok ? "selftest: PASS" : "selftest: FAIL")
         return ok ? 0 : 1
     }
+}
+
+func waitForCallback<Value>(_ start: (@escaping (Value) -> Void) -> Void) -> Value {
+    let done = DispatchSemaphore(value: 0)
+    var value: Value?
+    start {
+        value = $0
+        done.signal()
+    }
+    done.wait()
+    return value!
 }

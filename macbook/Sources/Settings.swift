@@ -48,6 +48,7 @@ enum Paths {
     }()
     static let configDir = home.appendingPathComponent(".config/whisper-dictate", isDirectory: true)
     static let envFile = configDir.appendingPathComponent("env")
+    static let serverTokenFile = configDir.appendingPathComponent("server.token")
     static let settingsFile = configDir.appendingPathComponent("lite.json")
     static let dictionaryFile = configDir.appendingPathComponent("dictionary.txt")
     static let localDir = home.appendingPathComponent(".local/share/whisper-dictate", isDirectory: true)
@@ -64,6 +65,10 @@ final class Settings {
     var hotkey: HotkeyChoice = .fn
     var localOnly = false
     var localFallback = true
+    var serverURL = ""
+    var serverEnabled = true
+    var serverDeadlineSeconds = 4.0
+    var serverCleanup = true
     var sounds = true
     var appendSpace = true
     var paste = true          // false: only copy to the clipboard
@@ -126,12 +131,20 @@ final class Settings {
     }
 
     func load() {
+        serverURL = ""
+        serverEnabled = true
+        serverDeadlineSeconds = 4
+        serverCleanup = true
         guard let data = try? Data(contentsOf: Paths.settingsFile),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         if let v = obj["mode"] as? String, let m = DictationMode(rawValue: v) { mode = m }
         if let v = obj["hotkey"] as? String, let h = HotkeyChoice(rawValue: v) { hotkey = h }
         if let v = obj["local_only"] as? Bool { localOnly = v }
         if let v = obj["local_fallback"] as? Bool { localFallback = v }
+        if let v = obj["server_url"] as? String { serverURL = v }
+        if let v = obj["server_enabled"] as? Bool { serverEnabled = v }
+        if let v = obj["server_deadline_seconds"] as? Double, v.isFinite, v > 0 { serverDeadlineSeconds = min(20, v) }
+        if let v = obj["server_cleanup"] as? Bool { serverCleanup = v }
         if let v = obj["sounds"] as? Bool { sounds = v }
         if let v = obj["append_space"] as? Bool { appendSpace = v }
         if let v = obj["paste"] as? Bool { paste = v }
@@ -162,6 +175,10 @@ final class Settings {
             "hotkey": hotkey.rawValue,
             "local_only": localOnly,
             "local_fallback": localFallback,
+            "server_url": serverURL,
+            "server_enabled": serverEnabled,
+            "server_deadline_seconds": serverDeadlineSeconds,
+            "server_cleanup": serverCleanup,
             "sounds": sounds,
             "append_space": appendSpace,
             "paste": paste,
@@ -194,9 +211,49 @@ final class Settings {
             Log.write("settings save failed: \(error.localizedDescription)")
         }
     }
+
+    static func parseServerURL(_ value: String) -> URL? {
+        guard let parts = URLComponents(string: value.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = parts.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil,
+              parts.query == nil, parts.fragment == nil, parts.path.isEmpty || parts.path == "/" else { return nil }
+        return parts.url
+    }
+
+    // Used by the installer to preserve every other key, including settings from newer versions.
+    static func updateServerURL(_ value: String) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: Paths.configDir, withIntermediateDirectories: true,
+                               attributes: [.posixPermissions: 0o700])
+        var object: [String: Any] = [:]
+        if fm.fileExists(atPath: Paths.settingsFile.path) {
+            let data = try Data(contentsOf: Paths.settingsFile)
+            guard let existing = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            object = existing
+        }
+        object["server_url"] = value
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
+        try data.write(to: Paths.settingsFile, options: .atomic)
+    }
 }
 
 enum Env {
+    static func loadServerToken() -> String? {
+        let url = Paths.serverTokenFile.resolvingSymlinksInPath()
+        guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return nil }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue, mode & 0o7177 != 0 {
+            Log.write("server.token: права шире 600, выполните chmod 600")
+        }
+        guard let file = try? String(contentsOf: url, encoding: .utf8),
+              let first = file.components(separatedBy: .newlines).first else { return nil }
+        let token = first.trimmingCharacters(in: .whitespaces)
+        guard !token.isEmpty, token.utf8.allSatisfy({ (33...126).contains($0) }) else { return nil }
+        return token
+    }
+
     /// Gemini keys from the process environment (GEMINI_API_KEY / GEMINI_API_KEYS) or from
     /// ~/.config/whisper-dictate/env. Several keys may be separated by commas or spaces.
     static func loadKeys() -> [String] {

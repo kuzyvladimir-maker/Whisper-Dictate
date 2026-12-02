@@ -3,10 +3,11 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/kuzyvladimir-maker/Whisper-Dictate/main/macbook/install.sh | bash
 #
-# или из клона репозитория:   bash macbook/install.sh [--with-local]
+# или из клона репозитория:   bash macbook/install.sh [--with-local] [--server-url URL]
 #
 #   --with-local   ещё и локальный движок: whisper.cpp + модель small (~470 МБ) и transcribe.cpp
 #                  (GigaAM v3, Parakeet — модель выбирается и скачивается в меню)
+#   --server-url   сохранить адрес сервера диктовки в lite.json
 #
 # Что делает: собирает приложение из исходников (нужны Xcode Command Line Tools),
 # кладёт его в ~/Applications, включает автозапуск, создаёт ~/.config/whisper-dictate/.
@@ -26,12 +27,21 @@ main() {
   local local_dir="$HOME/.local/share/whisper-dictate"
   local plist="$HOME/Library/LaunchAgents/$bundle_id.plist"
   local with_local=0
-  local arg
-  for arg in "$@"; do
-    case "$arg" in
+  local server_url=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
       --with-local) with_local=1 ;;
-      *) echo "Неизвестный параметр: $arg" >&2; exit 2 ;;
+      --server-url)
+        if [ "$#" -lt 2 ] || [ -z "$2" ] || [[ "$2" == --* ]]; then
+          echo "После --server-url укажите адрес сервера." >&2
+          exit 2
+        fi
+        server_url="$2"
+        shift
+        ;;
+      *) echo "Неизвестный параметр установки." >&2; exit 2 ;;
     esac
+    shift
   done
 
   say "Whisper Dictate Lite: установка на $(sw_vers -productName) $(sw_vers -productVersion), $(uname -m)"
@@ -62,6 +72,12 @@ main() {
   local build_out
   build_out="$(mktemp -d)/$app_name.app"
   bash "$src/build.sh" "$build_out"
+  if [ -n "$server_url" ]; then
+    if ! "$build_out/Contents/MacOS/WhisperDictateLite" --configure-server-url "$server_url"; then
+      rm -rf "$(dirname "$build_out")"
+      exit 2
+    fi
+  fi
 
   # 4. Замена установленной версии.
   local upgrading=0
@@ -141,6 +157,9 @@ PLIST
   say ""
   say "Готово. Приложение: $app (значок микрофона в строке меню)."
   say "Ключ Gemini: $keys_state  →  $conf_dir/env"
+  if [ -n "$server_url" ]; then
+    say "Адрес сервера сохранён. Поместите токен отдельным файлом в $conf_dir/server.token (права 600)."
+  fi
   say ""
   say "Первый запуск:"
   say "  1. macOS спросит «Универсальный доступ» → Открыть Системные настройки → включите Whisper Dictate Lite."
