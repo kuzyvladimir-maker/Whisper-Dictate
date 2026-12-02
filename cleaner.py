@@ -182,9 +182,20 @@ def _preserves_ending(raw: str, cleaned: str, terms: list[str]) -> bool:
         return [word for word in words if re.search(r"\d", word)]
 
     def negations(words):
-        return sum(word in ("не", "ни", "нет", "нельзя", "без") for word in words[-8:])
+        # Keep each marker next to its target without relying on a fixed word offset.
+        return [
+            (word, words[i + 1] if i + 1 < len(words) else "")
+            for i, word in enumerate(words)
+            if word in ("не", "ни", "нет", "нельзя", "без")
+        ]
 
-    if numbers(original) != numbers(candidate) or negations(original) != negations(candidate):
+    if numbers(original) != numbers(candidate):
+        return False
+    before, after = negations(original), negations(candidate)
+    if len(before) != len(after) or any(
+        marker != new_marker or not _same_ending_word(target, new_target)
+        for (marker, target), (new_marker, new_target) in zip(before, after)
+    ):
         return False
 
     def anchors(words):

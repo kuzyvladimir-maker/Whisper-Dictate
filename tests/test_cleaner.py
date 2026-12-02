@@ -104,6 +104,18 @@ class CleanerTests(unittest.TestCase):
         self.assertTrue(TextCleaner._sane(raw.removeprefix("Вход: <TRANSCRIPT>").removesuffix("</TRANSCRIPT>"),
                                           cleaned.removeprefix("Выход: ")))
 
+    def test_clean_keeps_raw_when_early_negation_is_lost_or_moved(self) -> None:
+        raw = "Не отправляй макет, а проверь смету. Затем запиши итог проверки в общий журнал."
+        for reply in (
+            raw.replace("Не отправляй", "Отправляй"),
+            raw.replace("Не отправляй макет, а проверь", "Отправляй макет, а не проверь"),
+        ):
+            with self.subTest(reply=reply):
+                self.assertEqual(cleaner_with(FakeGemini(reply)).clean(raw), (raw, None))
+
+        safe = "Не отправляй макет. Проверь смету, затем запиши итог проверки в общий журнал!"
+        self.assertEqual(cleaner_with(FakeGemini(safe)).clean(raw), (safe, "gemini"))
+
     def test_end_numbers_are_preserved_or_normalized(self) -> None:
         raw = "Согласуй договор с юристами и отправь отчет клиенту до 18:00."
         for wrong in ("Согласуй договор с юристами и отправь отчет клиенту.",
@@ -143,7 +155,7 @@ class CleanerTests(unittest.TestCase):
     def test_parallel_cleanup_is_ordered_and_keeps_rejected_chunks(self) -> None:
         barrier = threading.Barrier(2)
         first = ("Проверь состояние тестовой сборки. " * 24).strip()
-        second = ("Подтверди результат проверки сервиса. " * 24).strip()
+        second = "Не подтверждай заявку. " + ("Подтверди результат проверки сервиса. " * 23).strip()
         third = ("Запиши итог синтетического прогона. " * 24).strip()
         raw = "\n".join((first, second, third))
         first_started = threading.Event()
@@ -159,7 +171,7 @@ class CleanerTests(unittest.TestCase):
                     time.sleep(0.08)
                 if "сервиса" in text:
                     first_started.wait(0.5)
-                    result = "Обрыв."
+                    result = text.replace("Не подтверждай", "Подтверждай")
                 else:
                     result = text.replace("Проверь", "Проверь,").replace("Запиши", "Запиши,")
                 return 200, {"candidates": [{"content": {"parts": [{"text": result}]}, "finishReason": "STOP"}]}

@@ -256,6 +256,20 @@ class DictationHTTPTests(unittest.TestCase):
         code, response = self.request()
         self.assertEqual((code, response["text"], response["cleanup"]), (200, self.engine.text, "rejected"))
 
+    def test_cleanup_preserves_early_negation_and_number_value(self) -> None:
+        self.engine.text = "Не отправляй 125 коробок. Затем внеси итог проверки в общий журнал."
+        for reply, expected, status in (
+            (self.engine.text.replace("Не отправляй", "Отправляй"), self.engine.text, "rejected"),
+            (self.engine.text.replace("125", "12.5"), self.engine.text, "rejected"),
+            (self.engine.text.replace("125", "12,5"), self.engine.text, "rejected"),
+            (self.engine.text.replace("125", "сто двадцать пять"), None, "gemini-fake"),
+        ):
+            with self.subTest(reply=reply):
+                self.cleaner.reply = reply
+                code, response = self.request()
+                self.assertEqual((code, response["text"], response["cleanup"]),
+                                 (200, expected or reply, status))
+
     def test_only_fillers_removed(self) -> None:
         self.server.pipeline.transcriber.fillers = False
         code, response = self.request()
