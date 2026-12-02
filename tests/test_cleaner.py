@@ -68,6 +68,35 @@ class CleanerTests(unittest.TestCase):
         text, used = cleaner_with(fake).clean(MEDIUM)
         self.assertEqual((text, used), (MEDIUM, None))
 
+    def test_tail_loss_is_rejected_even_with_sane_length(self) -> None:
+        prefix = "Согласуй итоговый документ со всей командой перед пятничной встречей."
+        raw = prefix + " Затем перечисли оплаты."
+        result = cleaner_with(FakeGemini(prefix)).clean_detailed(raw)
+        self.assertEqual((result.text, result.status), (raw, "rejected"))
+
+    def test_repeated_earlier_words_cannot_replace_the_ending(self) -> None:
+        prefix = "В конце проверь остатки. Потом обсуди открытые вопросы с командой."
+        raw = prefix + " Перед публикацией проверь остатки."
+        self.assertFalse(TextCleaner._sane(raw, prefix))
+
+    def test_last_word_is_required_when_first_two_anchors_survive(self) -> None:
+        raw = "После обсуждения с командой обнови название карточки и цену."
+        self.assertFalse(TextCleaner._sane(raw, "После обсуждения с командой обнови название карточки."))
+
+    def test_ending_accepts_punctuation_case_yo_and_inflections(self) -> None:
+        raw = "Вчера мы говорили с командой о новых зелёных коробках."
+        cleaned = "Вчера мы с командой обсуждали новые ЗЕЛЕНЫЕ коробки!"
+        self.assertTrue(TextCleaner._sane(raw, cleaned))
+
+    def test_ending_allows_local_and_unpunctuated_trailing_fillers(self) -> None:
+        raw = "Ну, мы вчера, ну, поговорили о сроках финальной поставки, ну вот"
+        cleaned = "Мы вчера поговорили о сроках финальной поставки."
+        self.assertTrue(TextCleaner._sane(raw, cleaned))
+
+    def test_meaningful_trailing_word_is_required(self) -> None:
+        raw = "Перед публикацией сделай этот текст короче."
+        self.assertFalse(TextCleaner._sane(raw, "Перед публикацией сделай этот текст."))
+
 
 if __name__ == "__main__":
     unittest.main()

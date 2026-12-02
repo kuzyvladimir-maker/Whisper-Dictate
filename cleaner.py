@@ -5,11 +5,14 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from typing import NamedTuple
 
 from gemini_client import ENV_FILE, GeminiError, GeminiTextClient, load_keys
+from transcriber import strip_fillers
 
 # Правила «причёсывания» диктовки. Дизайн по образцу открытых лидеров рынка
 # (VoiceInk): инструкции отдельно, транскрипт в тегах-«карантине», словарь как
@@ -62,6 +65,52 @@ def _strip_think_blocks(text: str) -> str:
     return text.strip()
 
 
+def _ending_words(text: str) -> list[str]:
+    text = strip_fillers(text, strip_trailing=False).casefold().replace("ё", "е")
+    # A bare terminal "короче" or "там" can carry meaning.
+    text = re.sub(r"(?:,\s*(?:ну|вот|короче|там)|\s+ну\s+вот)[.!?…\s]*$", "", text)
+    # The code mode can turn a spoken extension or separator into punctuation.
+    text = re.sub(r"\bточка\s+пай\b", ".py", text)
+    text = re.sub(r"\b(?:нижнее подчеркивание|слэш)\b", " ", text)
+    return re.findall(r"[^\W\d_]{3,}", text)
+
+
+def _same_ending_word(raw: str, cleaned: str) -> bool:
+    if raw == cleaned:
+        return True
+    # A conservative Russian inflection tolerance: keep a common stem and
+    # allow up to two changed terminal letters on each side.
+    if not re.fullmatch(r"[а-я]+", raw) or not re.fullmatch(r"[а-я]+", cleaned):
+        return False
+    stem_length = max(3, max(len(raw), len(cleaned)) - 2)
+    return len(min(raw, cleaned, key=len)) >= stem_length and raw[:stem_length] == cleaned[:stem_length]
+
+
+def _preserves_ending(raw: str, cleaned: str) -> bool:
+    anchors = _ending_words(raw)[-3:]
+    if not anchors:
+        return True
+    tail = _ending_words(cleaned)
+    # Check the last anchor near the end first, then an earlier anchor in
+    # order. Words repeated far back in the output cannot stand in for the tail.
+    for end in range(len(tail) - 1, max(-1, len(tail) - 4), -1):
+        if _same_ending_word(anchors[-1], tail[end]):
+            if len(anchors) == 1 or any(
+                _same_ending_word(anchor, word)
+                for anchor in anchors[:-1]
+                for word in tail[max(0, end - 6):end]
+            ):
+                return True
+    return False
+
+
+class CleanupResult(NamedTuple):
+    text: str
+    status: str
+    backend: str | None = None
+    model: str | None = None
+
+
 class TextCleaner:
     """LLM-«причёсывание» готового транскрипта.
 
@@ -69,11 +118,13 @@ class TextCleaner:
     "claude" (claude -p по подписке). Любая ошибка/сомнение -> возвращается
     исходный текст: чистка никогда не должна терять диктовку."""
 
-    def __init__(self, config: dict, vocabulary=None) -> None:
+    def __init__(self, config: dict, vocabulary=None, log=None) -> None:
         self.config = config
         self.vocabulary = vocabulary
         self._gemini: GeminiTextClient | None = None
         self._gemini_env_mtime: float | None = None
+        self._client_lock = threading.Lock()
+        self._log = log if log is not None else lambda msg: print(msg, file=sys.stderr, flush=True)
         self.last_model: str | None = None
 
     @property
@@ -91,18 +142,19 @@ class TextCleaner:
             mtime = ENV_FILE.stat().st_mtime
         except OSError:
             mtime = None
-        if self._gemini is None or mtime != self._gemini_env_mtime:
-            self._gemini = GeminiTextClient(load_keys())
-            self._gemini_env_mtime = mtime
-        return self._gemini
+        with self._client_lock:
+            if self._gemini is None or mtime != self._gemini_env_mtime:
+                self._gemini = GeminiTextClient(load_keys(), log=self._log)
+                self._gemini_env_mtime = mtime
+            return self._gemini
 
-    def gemini_models(self, text: str) -> list[str]:
+    def gemini_models(self, text: str, mode: str | None = None) -> list[str]:
         """Short text in normal mode -> flash-lite (15/min, 500/day free); long text and the
         email/code modes -> flash (5/min, 20/day). The other model is the fallback."""
         quality = str(self.config.get("cleanup_gemini_model", "gemini-3.6-flash"))
         fast = str(self.config.get("cleanup_gemini_fast_model", "gemini-3.5-flash-lite"))
         long_words = int(self.config.get("cleanup_gemini_long_words", 60))
-        wants_quality = self.mode != "normal" or len(text.split()) >= long_words
+        wants_quality = (mode or self.mode) != "normal" or len(text.split()) >= long_words
         return [quality, fast] if wants_quality else [fast, quality]
 
     # --- настройки -----------------------------------------------------------
@@ -129,35 +181,42 @@ class TextCleaner:
     # --- публичное API ---------------------------------------------------------
     def clean(self, text: str, backend: str | None = None, context: str | None = None) -> tuple[str, str | None]:
         """Возвращает (текст, использованный_бэкенд|None). Никогда не бросает."""
+        result = self.clean_detailed(text, backend, context)
+        return result.text, result.backend
+
+    def clean_detailed(
+        self, text: str, backend: str | None = None, context: str | None = None, *, mode: str | None = None,
+    ) -> CleanupResult:
         use = backend or self.backend
+        mode = mode or self.mode
         if use not in ("local", "claude", "gemini"):
-            return text, None
+            return CleanupResult(text, "skipped")
         words = len(text.split())
         # Short phrases: nothing to clean, the delay would be noticeable. The email and
         # code modes reshape even short text, so they always go through Gemini.
         min_words = int(self.config.get("cleanup_min_words", 7))
-        if use == "gemini" and self.mode != "normal":
+        if use == "gemini" and mode != "normal":
             min_words = 1
-        if words < min_words:
-            return text, None
+        if not words or words < min_words:
+            return CleanupResult(text, "skipped")
+        model = None
         try:
             if use == "local":
                 cleaned = self._clean_local(text)
             elif use == "gemini":
-                cleaned = self._clean_gemini(text, context=context)
+                cleaned, model = self._clean_gemini(text, context, mode)
             else:
                 cleaned = self._clean_claude(text)
-        except Exception as exc:
-            print(f"cleaner: {use} failed ({exc}); keeping raw text", file=sys.stderr, flush=True)
-            return text, None
+        except Exception:
+            self._log(f"cleaner: {use} failed; keeping raw text")
+            return CleanupResult(text, "failed")
         cleaned = _strip_think_blocks(cleaned).strip()
         if not self._sane(text, cleaned):
-            print(
-                f"cleaner: {use} output rejected (len {len(text)} -> {len(cleaned)}); keeping raw",
-                file=sys.stderr, flush=True,
-            )
-            return text, None
-        return cleaned, use
+            self._log(f"cleaner: {use} output rejected; keeping raw text")
+            return CleanupResult(text, "rejected")
+        if model is not None:
+            self.last_model = model
+        return CleanupResult(cleaned, "accepted", use, model)
 
     def warmup(self) -> None:
         """Подгрузить модель / открыть соединение, пока пользователь ещё говорит."""
@@ -211,12 +270,12 @@ class TextCleaner:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
         return str((payload.get("message") or {}).get("content") or "")
 
-    def _clean_gemini(self, text: str, context: str | None = None) -> str:
+    def _clean_gemini(self, text: str, context: str | None, mode: str) -> tuple[str, str]:
         """Only the finished transcript goes to Google; audio stays on the Mac.
         Hard deadline (default 4 s, a little more for long texts): past it the caller
         keeps the raw text, so a dictation never hangs on the network."""
         system = _SYSTEM_PROMPT
-        extra = _MODE_PROMPTS.get(self.mode, "")
+        extra = _MODE_PROMPTS.get(mode, "")
         if extra:
             system = system + "\n\n" + extra
         # The shared dictionary is the spelling authority. Unlike the small local model,
@@ -233,12 +292,11 @@ class TextCleaner:
         t0 = time.monotonic()
         try:
             out, model = self._gemini_client().generate(
-                system, f"<TRANSCRIPT>{text}</TRANSCRIPT>", self.gemini_models(text), deadline
+                system, f"<TRANSCRIPT>{text}</TRANSCRIPT>", self.gemini_models(text, mode), deadline
             )
         except GeminiError as exc:
             raise RuntimeError(f"gemini: {exc} ({time.monotonic() - t0:.1f}s)") from exc
-        self.last_model = model
-        return out
+        return out, model
 
     def _clean_claude(self, text: str) -> str:
         binary = self._claude_bin()
@@ -263,4 +321,4 @@ class TextCleaner:
         if not cleaned:
             return False
         ratio = len(cleaned) / max(len(raw), 1)
-        return 0.55 <= ratio <= 1.25
+        return 0.55 <= ratio <= 1.25 and _preserves_ending(raw, cleaned)

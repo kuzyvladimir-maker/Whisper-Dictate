@@ -63,6 +63,12 @@ class GeminiClientTests(unittest.TestCase):
         with self.assertRaises(GeminiError):
             c.generate("s", "t", ["m"], deadline_seconds=0.5)
 
+    def test_deadline_includes_wait_for_busy_client(self) -> None:
+        c = ScriptedClient({"k1": (0, 200, ok("unused"))})
+        with c._lock, self.assertRaisesRegex(GeminiError, "deadline waiting for Gemini client"):
+            c.generate("s", "t", ["m"], deadline_seconds=0.05)
+        self.assertEqual(c.calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

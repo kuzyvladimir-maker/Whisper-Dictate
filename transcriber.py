@@ -123,7 +123,7 @@ _TAIL_FILLER = re.compile(r"(?<=[^\s,.!?…])[,\s]+(?:ну\s+вот|вот|ну|
 _FILLER_SENTENCE = re.compile(r"(^|(?<=[.!?…]))\s*(?:ну\s+вот|вот|ну|короче|так)\s*[.!?…]+", re.IGNORECASE)
 
 
-def strip_fillers(text: str) -> str:
+def strip_fillers(text: str, *, strip_trailing: bool = True) -> str:
     """Conservative local removal of hesitations and filler words.
 
     GigaAM transcribes verbatim ("ну", "вот", "э-э") where whisper silently dropped them;
@@ -138,7 +138,8 @@ def strip_fillers(text: str) -> str:
         t = _FILLER_SENTENCE.sub("", t)
         t = _LEAD_FILLER.sub(lambda m: m.group(1), t)
         t = _MID_FILLER.sub(" ", t)
-        t = _TAIL_FILLER.sub(r"\1", t)
+        if strip_trailing:
+            t = _TAIL_FILLER.sub(r"\1", t)
     t = re.sub(r"\s+([,.!?…])", r"\1", t)
     t = re.sub(r",\s*([.!?…])", r"\1", t)
     t = re.sub(r",{2,}", ",", t)

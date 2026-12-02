@@ -6,10 +6,16 @@ cd "$APP_DIR"
 
 PYTHON="${PYTHON:-$APP_DIR/.venv/bin/python}"
 
-"$PYTHON" -m py_compile main.py paste.py recorder.py transcriber.py vocabulary.py whisper_server.py cleaner.py gemini_client.py live_chunker.py transcribe_engine.py
-"$PYTHON" -m ruff check main.py paste.py recorder.py transcriber.py vocabulary.py whisper_server.py cleaner.py gemini_client.py live_chunker.py transcribe_engine.py tests
+SOURCES=(main.py paste.py recorder.py transcriber.py vocabulary.py whisper_server.py cleaner.py gemini_client.py
+         live_chunker.py transcribe_engine.py dictation_server.py)
+
+"$PYTHON" -m py_compile "${SOURCES[@]}"
+"$PYTHON" -m ruff check "${SOURCES[@]}" tests
 "$PYTHON" -m unittest discover -s tests -v
-bash -n install.sh build_app.sh build_pkg.sh uninstall.sh control.sh check.sh
+for script in install.sh build_app.sh build_pkg.sh uninstall.sh control.sh check.sh \
+              server/install_server.sh server/uninstall_server.sh; do
+  bash -n "$script"
+done
 jq empty config.json karabiner/whisper_fn_to_f18.template.json
 
 echo "All checks passed."

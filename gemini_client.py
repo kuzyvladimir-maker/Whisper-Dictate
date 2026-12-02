@@ -213,7 +213,9 @@ class GeminiTextClient:
         if not self.keys:
             raise GeminiError("no Gemini keys")
         deadline = time.monotonic() + deadline_seconds
-        with self._lock:
+        if not self._lock.acquire(timeout=deadline_seconds):
+            raise GeminiError("deadline waiting for Gemini client")
+        try:
             tried: set[str] = set()
             in_flight: dict = {}
             hedged = False
@@ -266,6 +268,8 @@ class GeminiTextClient:
                     if outcome[0] == "retry_same":
                         tried.discard(att.pair)
                     last_error = outcome[1]
+        finally:
+            self._lock.release()
 
     def _outcome(self, att: _Attempt, fut) -> tuple[str, str]:
         """('ok', text) | ('retry', why) | ('retry_same', why) | ('fatal', why). Caller thread."""
