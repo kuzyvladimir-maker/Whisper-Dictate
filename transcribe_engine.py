@@ -58,20 +58,27 @@ def find_cli(configured: str = "") -> Path | None:
 class TranscribeCppEngine:
     """Drop-in for WhisperEngine (start/stop/transcribe_detailed/live chunk/warmup)."""
 
-    def __init__(self, cli: Path, model: Path, model_id: str, fallback, timeout: float = 60.0) -> None:
+    def __init__(
+        self, cli: Path, model: Path, model_id: str, fallback, timeout: float = 60.0,
+        *, log=None, fallback_min_seconds: float = 2.0,
+    ) -> None:
         self.cli = cli
         self.model = model
         self.model_id = model_id
         self.fallback = fallback
         self.timeout = timeout
+        self.fallback_min_seconds = fallback_min_seconds
         self._lock = threading.Lock()
+        self._log = log if log is not None else lambda msg: print(msg, file=sys.stderr, flush=True)
 
     # Whisper stays loaded so a fallback is instant; it is no longer pinged on every recording.
     def start(self) -> None:
-        self.fallback.start()
+        if self.fallback is not None:
+            self.fallback.start()
 
     def stop(self) -> None:
-        self.fallback.stop()
+        if self.fallback is not None:
+            self.fallback.stop()
 
     def transcribe(self, audio_path: Path) -> str:
         return self.transcribe_detailed(audio_path).text
@@ -99,26 +106,30 @@ class TranscribeCppEngine:
             text = self._run(audio_path)
             elapsed = time.monotonic() - t0
         except Exception as exc:
-            print(f"transcribe.cpp: {exc}; falling back to whisper", file=sys.stderr, flush=True)
-            return replace(self.fallback.transcribe_detailed(audio_path), retried=True)
+            if self.fallback is None:
+                raise
+            self._log(f"transcribe.cpp: {exc}; falling back to whisper")
+            return replace(self.fallback.transcribe_detailed(audio_path), retried=True, audio_peak=peak)
         # Audible speech but nothing recognised: let whisper have a go, as the confidence retry did.
-        if not text and duration and duration >= 2 and (peak or 0) >= 0.02:
-            print("transcribe.cpp: empty result on audible audio; retrying via whisper", file=sys.stderr, flush=True)
-            return replace(self.fallback.transcribe_detailed(audio_path), retried=True)
-        print(f"transcribe.cpp {self.model_id}: {duration or 0:.1f}s audio in {elapsed:.2f}s",
-              file=sys.stderr, flush=True)
+        if (self.fallback is not None and not text and duration
+                and duration >= self.fallback_min_seconds and (peak or 0) >= 0.02):
+            self._log("transcribe.cpp: empty result on audible audio; retrying via whisper")
+            return replace(self.fallback.transcribe_detailed(audio_path), retried=True, audio_peak=peak)
+        self._log(f"transcribe.cpp {self.model_id}: {duration or 0:.1f}s audio in {elapsed:.2f}s")
         return WhisperResponse(text=text, backend=self.model_id, duration=duration, audio_peak=peak)
 
     def transcribe_live_chunk(self, chunk_path: Path) -> str:
         return self.transcribe_detailed(chunk_path).text
 
-    def warmup(self, warmup_wav: Path | None = None) -> None:
+    def warmup(self, warmup_wav: Path | None = None) -> bool:
         """Called when recording starts: keeps GigaAM's weights and Metal kernels hot (~0.1 s)."""
         if warmup_wav is None or not Path(warmup_wav).exists():
-            return
+            return False
         if self._lock.locked():
-            return
+            return False
         try:
             self._run(Path(warmup_wav))
         except Exception as exc:
-            print(f"transcribe.cpp: warmup failed ({exc})", file=sys.stderr, flush=True)
+            self._log(f"transcribe.cpp: warmup failed ({exc})")
+            return False
+        return True

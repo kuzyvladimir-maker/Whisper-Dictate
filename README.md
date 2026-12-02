@@ -78,6 +78,50 @@ the last application where dictation was started.
   - Словари для отдельных приложений лежат в папке `dictionaries/` рядом.
   - Пункт меню «➕ Добавить слово из буфера» дописывает скопированное слово.
 
+## Сервер диктовки
+
+Lite отправляет запись по Tailscale на iMac. GigaAM v3 распознаёт её локально,
+затем применяются фильтр слов-паразитов и общий словарь. Для запуска нужны
+Python 3.11+, установленный `transcribe-cli` и модель `gigaam-v3-e2e-rnnt`.
+При сбое GigaAM сервер использует `whisper-cli` с `ggml-large-v3-turbo.bin`, если
+оба файла доступны в `vendor/whisper.cpp` (в `build/bin/` и `models/` соответственно).
+
+```bash
+.venv/bin/python dictation_server.py --check
+.venv/bin/python dictation_server.py --print-url
+.venv/bin/python dictation_server.py
+```
+
+`--check` проверяет возможность занять порт, доступ к токену и прогрев ASR.
+Настройки читаются из `config.json` и `config.local.json`. По умолчанию сервер
+слушает `127.0.0.1` и обнаруженный IPv4 Tailscale на порту 8765.
+Адрес и порт можно переопределить через `server_bind`/`server_port` или
+`--bind`/`--port`. Если адрес Tailscale недоступен при запуске, сервер слушает
+localhost. `--bind 127.0.0.1` включает этот режим явно.
+Если `--check` видит адрес Tailscale, а запрос с другого устройства зависает,
+проверьте входящие подключения для интерпретатора из `.venv` в брандмауэре macOS.
+
+- `GET /v1/health` без авторизации возвращает `ok`, `engine` и `version: 1`.
+- `POST /v1/dictate?mode=normal&cleanup=1` принимает сырые `audio/wav` или `audio/aac`
+  (ADTS) до 64 МиБ с `Authorization: Bearer <токен>`. Режимы — `normal`,
+  `email`, `code`. `app` выбирает словарь приложения, `lang` задаёт язык
+  запасному движку Whisper.
+- Ответ содержит `text`, `raw_text`, `engine`, `cleanup`, `audio_seconds`
+  и `timing` (`decode`, `asr`, `clean`, `total` в секундах). `cleanup`
+  содержит имя модели Gemini либо `none`, `skipped`, `failed` или `rejected`.
+  При ошибке Gemini или потере концовки сервер возвращает локально обработанный текст.
+
+Токен создаётся в `~/.config/whisper-dictate/server.token` с правами `600`.
+Передайте его в настройки Lite через защищённый канал. Временное аудио удаляется
+до причёсывания, в журнал попадают только метрики запросов. Gemini получает
+только готовый текст и подсказки словаря при включённой чистке. Используйте
+`cleanup=0` для полностью локальной обработки. Для тестового запуска можно
+передать отдельный токен через `WHISPER_DICTATE_SERVER_TOKEN`.
+
+`bash server/install_server.sh` загружает отдельный LaunchAgent
+`com.whisperdictate.server` с журналом `~/Library/Logs/WhisperDictateServer.log`.
+`bash server/uninstall_server.sh` выгружает его и удаляет plist.
+
 ## Development checks
 
 ```bash

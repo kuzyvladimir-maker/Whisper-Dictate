@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 # Shared master dictionary (iMac + MacBook) in iCloud Drive: private, synced by macOS.
@@ -55,6 +56,7 @@ class Vocabulary:
         self.cache_path = cache_path
         self.context_cache_dir = context_cache_dir
         self._contexts: dict[str, Vocabulary] = {}
+        self._read_lock = threading.Lock()
         self.rules: list[tuple[re.Pattern, str]] = []
         self.terms: list[str] = []
         self._mtime = 0.0
@@ -175,14 +177,15 @@ class Vocabulary:
             pass
 
     def apply(self, text: str, context: str | None = None) -> str:
-        # Pick up edits to the dictionary without restarting the app.
-        self._reload_if_changed()
-        for pattern, target in self.rules:
-            text = pattern.sub(target, text)
-        contextual = self._get_context(context)
-        if contextual is not None:
-            text = contextual.apply(text)
-        return text
+        with self._read_lock:
+            # Pick up edits to the dictionary without restarting the app.
+            self._reload_if_changed()
+            for pattern, target in self.rules:
+                text = pattern.sub(target, text)
+            contextual = self._get_context(context)
+            if contextual is not None:
+                text = contextual.apply(text)
+            return text
 
     def prompt(self, base: str = "", context: str | None = None) -> str:
         """Bias Whisper toward the correct spellings by listing them as context."""
@@ -243,16 +246,17 @@ class Vocabulary:
 
     def all_terms(self, context: str | None = None) -> list[str]:
         """Global + per-app terms, deduplicated (for the Gemini cleanup prompt)."""
-        self._reload_if_changed()
-        terms = list(self.terms)
-        contextual = self._get_context(context)
-        if contextual is not None:
-            contextual._reload_if_changed()
-            terms.extend(contextual.terms)
-        seen: set[str] = set()
-        out: list[str] = []
-        for t in terms:
-            if t.lower() not in seen:
-                seen.add(t.lower())
-                out.append(t)
-        return out
+        with self._read_lock:
+            self._reload_if_changed()
+            terms = list(self.terms)
+            contextual = self._get_context(context)
+            if contextual is not None:
+                contextual._reload_if_changed()
+                terms.extend(contextual.terms)
+            seen: set[str] = set()
+            out: list[str] = []
+            for t in terms:
+                if t.lower() not in seen:
+                    seen.add(t.lower())
+                    out.append(t)
+            return out

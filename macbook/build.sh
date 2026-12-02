@@ -9,7 +9,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT="${1:-$HERE/build/Whisper Dictate Lite.app}"
 ARCHS="${ARCHS:-$(uname -m)}"
 MIN_MACOS="${MIN_MACOS:-11.0}"
-VERSION="${WDL_VERSION:-0.1.0}"
+VERSION="${WDL_VERSION:-0.2.0}"
 BUNDLE_ID="com.whisperdictate.lite"
 EXE="WhisperDictateLite"
 SIGN_IDENTITY_NAME="Whisper Dictate Lite Self-Signed"
@@ -57,6 +57,10 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>$MIN_MACOS</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key><true/>
+  </dict>
   <key>NSMicrophoneUsageDescription</key><string>Запись голоса для диктовки. Последние 20 записей сохраняются локально для повторной отправки.</string>
 </dict>
 </plist>
