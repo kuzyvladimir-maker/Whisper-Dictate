@@ -67,7 +67,9 @@ final class Settings {
     var localFallback = true
     var serverURL = ""
     var serverEnabled = true
-    var serverDeadlineSeconds = 4.0
+    static let minimumServerDeadline = 15.0
+    static let maximumServerDeadline = 60.0
+    var serverDeadlineSeconds = Settings.minimumServerDeadline
     var serverCleanup = true
     var sounds = true
     var appendSpace = true
@@ -133,7 +135,7 @@ final class Settings {
     func load() {
         serverURL = ""
         serverEnabled = true
-        serverDeadlineSeconds = 4
+        serverDeadlineSeconds = Self.minimumServerDeadline
         serverCleanup = true
         guard let data = try? Data(contentsOf: Paths.settingsFile),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
@@ -143,7 +145,9 @@ final class Settings {
         if let v = obj["local_fallback"] as? Bool { localFallback = v }
         if let v = obj["server_url"] as? String { serverURL = v }
         if let v = obj["server_enabled"] as? Bool { serverEnabled = v }
-        if let v = obj["server_deadline_seconds"] as? Double, v.isFinite, v > 0 { serverDeadlineSeconds = min(20, v) }
+        if let v = obj["server_deadline_seconds"] as? Double, v.isFinite, v > 0 {
+            serverDeadlineSeconds = max(Self.minimumServerDeadline, min(Self.maximumServerDeadline, v))
+        }
         if let v = obj["server_cleanup"] as? Bool { serverCleanup = v }
         if let v = obj["sounds"] as? Bool { sounds = v }
         if let v = obj["append_space"] as? Bool { appendSpace = v }
@@ -217,7 +221,37 @@ final class Settings {
               let scheme = parts.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil,
               parts.query == nil, parts.fragment == nil, parts.path.isEmpty || parts.path == "/" else { return nil }
-        return parts.url
+        guard let url = parts.url, url.port.map({ (1...65535).contains($0) }) ?? true else { return nil }
+        if scheme == "http" {
+            guard parts.percentEncodedHost == host, isPrivateHTTPHost(host.lowercased()) else { return nil }
+        }
+        return url
+    }
+
+    private static func isPrivateHTTPHost(_ host: String) -> Bool {
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        let octets = labels.compactMap { label -> UInt8? in
+            guard let octet = UInt8(label), String(octet) == label else { return nil }
+            return octet
+        }
+        if labels.count == 4 && octets.count == 4 {
+            return host == "127.0.0.1" || (octets[0] == 100 && (64...127).contains(octets[1]))
+        }
+        let dnsLabel = #"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"#
+        guard labels.allSatisfy({ $0.range(of: dnsLabel, options: .regularExpression) != nil }) else { return false }
+        return host.hasSuffix(".ts.net") || host.hasSuffix(".local")
+            || (labels.count == 1 && host.range(of: #"^([0-9]+|0x[0-9a-f]+)$"#, options: .regularExpression) == nil)
+    }
+
+    static func bundledServerURL(_ value: String) -> URL? {
+        guard let url = parseServerURL(value) else { return nil }
+        if url.scheme?.lowercased() == "http", let host = url.host?.lowercased(),
+           host != "127.0.0.1", host != "localhost" {
+            let ats = Bundle.main.object(forInfoDictionaryKey: "NSAppTransportSecurity") as? [String: Any]
+            let domains = ats?["NSExceptionDomains"] as? [String: [String: Bool]]
+            guard domains?[host]?["NSExceptionAllowsInsecureHTTPLoads"] == true else { return nil }
+        }
+        return url
     }
 
     // Used by the installer to preserve every other key, including settings from newer versions.

@@ -42,6 +42,12 @@ enum RecordingStore {
         return sorted(in: dir).last
     }
 
+    static func retrySamples(unsaved: [Int16]?, failed: [Int16]?, in dir: URL = RecordingStore.dir) -> [Int16]? {
+        if let samples = unsaved ?? failed { return samples }
+        guard let url = latest(in: dir) else { return nil }
+        return try? Audio.load(url)
+    }
+
     static func hasAny(in dir: URL = RecordingStore.dir) -> Bool {
         return !sorted(in: dir).isEmpty
     }

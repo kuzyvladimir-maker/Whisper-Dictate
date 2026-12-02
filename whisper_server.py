@@ -172,8 +172,10 @@ class WhisperCli:
         beam_size: int | None = None,
         best_of: int | None = None,
         use_vad: bool | None = None,
+        timeout: float | None = None,
     ) -> WhisperResponse:
         audio_path = Path(audio_path)
+        timeout = self.timeout if timeout is None else min(self.timeout, timeout)
         selected_beam = self.beam_size if beam_size is None else beam_size
         selected_best_of = self.best_of if best_of is None else best_of
         selected_vad = self.vad if use_vad is None else use_vad
@@ -191,10 +193,10 @@ class WhisperCli:
                     args,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    timeout=self.timeout,
+                    timeout=timeout,
                 )
             except subprocess.TimeoutExpired as exc:
-                raise WhisperServerError(f"whisper-cli timed out after {self.timeout:.0f}s") from exc
+                raise WhisperServerError(f"whisper-cli timed out after {timeout:.1f}s") from exc
             if proc.returncode != 0:
                 details = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
                 tail = " | ".join(details[-3:])

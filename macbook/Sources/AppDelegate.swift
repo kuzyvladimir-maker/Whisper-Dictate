@@ -90,7 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func reload() {
         gemini.setKeys(Env.loadKeys())
         let token = Env.loadServerToken()
-        if let url = Settings.parseServerURL(settings.serverURL), let token = token {
+        if let url = Settings.bundledServerURL(settings.serverURL), let token = token {
             server = DictationServer(url: url, token: token, deadlineSeconds: settings.serverDeadlineSeconds,
                                      cleanup: settings.serverCleanup)
         } else {
@@ -252,13 +252,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let drain = self.recorder.lastDrain
             Log.write("recording stopped: \(fmt(Double(samples.count) / Recorder.sampleRate))s, peak \(fmt(Double(peak))), "
                       + String(format: "audio lag at stop %.0f ms", drain.lagMs))
-            let saved = RecordingStore.save(samples, keep: keep)
+            let seconds = Double(samples.count) / Recorder.sampleRate
+            let audible = Audio.isDictation(seconds: seconds, peak: peak)
+            let saved = audible ? RecordingStore.save(samples, keep: keep) : nil
             DispatchQueue.main.async {
                 guard my == self.session else { return }
-                self.unsavedAudio = keep > 0 && saved == nil ? samples : nil
-                if keep > 0 && !samples.isEmpty && saved == nil {
-                    self.failedAudio = samples
-                    self.showError("Не удалось сохранить запись на диск; до выхода она доступна в памяти")
+                if audible {
+                    self.unsavedAudio = saved == nil ? samples : nil
+                    if keep > 0 && saved == nil {
+                        self.showError("Не удалось сохранить запись на диск; до выхода она доступна в памяти")
+                    }
                 }
                 self.process(samples: samples, peak: peak, released: released)
             }
@@ -330,13 +333,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func process(samples: [Int16], peak: Float, released: Date) {
         let seconds = Double(samples.count) / Recorder.sampleRate
-        if seconds < 0.3 {
+        if seconds < Audio.minimumDictationSeconds {
             cancelServerProbe()
             state = .idle
             updateIcon()
             return
         }
-        if peak < 0.006 {
+        if !Audio.isDictation(seconds: seconds, peak: peak) {
             cancelServerProbe()
             state = .idle
             Log.write("silence: peak=\(peak) audio=\(fmt(seconds))s")
@@ -391,8 +394,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let dictation = try result.get()
                     Log.write(dictation.timingLine)
                     let text = try dictation.response.deliveryText(mode: mode, peak: peak, seconds: seconds)
+                    self.dictionary.refresh()
                     self.deliver(text, mode: mode, released: released, seconds: seconds,
-                                 engine: dictation.response.engineLabel, applyDictionary: false)
+                                 engine: dictation.response.engineLabel)
                 } catch {
                     Log.write("server failed: \(error.localizedDescription)")
                     if self.server === server, case .failure(let error) = result {
@@ -425,8 +429,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard token == self.session, self.state == .processing else { return }
                 switch result {
                 case .success(let r):
+                    let text = Prompts.clean(r.text, mode: mode)
+                    if text.isEmpty {
+                        let reason = "Gemini вернул пустой текст"
+                        if self.settings.localFallback && self.local.isAvailable {
+                            self.runLocal(samples, released: released, seconds: seconds, token: token, reason: reason)
+                        } else {
+                            self.fail(samples, reason)
+                        }
+                        return
+                    }
                     let engine = r.attempts > 1 ? "\(r.model), попыток \(r.attempts)" : r.model
-                    self.deliver(Prompts.clean(r.text, mode: mode), mode: mode, released: released,
+                    self.deliver(text, mode: mode, released: released,
                                  seconds: seconds, engine: engine, key: r.keyIndex, requests: r.attempts)
                 case .failure(let e):
                     Log.write("gemini failed: \(e.localizedDescription)")
@@ -449,6 +463,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard token == self.session, self.state == .processing else { return }
                 switch result {
                 case .success(let text):
+                    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        self.fail(samples, "Речь не распознана")
+                        return
+                    }
                     let name = self.local.locate()?.name ?? "локально"
                     let engine = reason == nil ? name : "\(name) (фолбэк)"
                     self.deliver(text, mode: self.settings.mode, released: released, seconds: seconds, engine: engine)
@@ -461,7 +479,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func deliver(_ text: String, mode: DictationMode, released: Date, seconds: Double, engine: String,
-                         key: Int? = nil, requests: Int? = nil, applyDictionary: Bool = true) {
+                         key: Int? = nil, requests: Int? = nil) {
         state = .idle
         pendingAudio = nil
         failedAudio = nil
@@ -473,7 +491,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             updateIcon()
             return
         }
-        var out = applyDictionary ? dictionary.apply(text, bundleID: context) : text
+        var out = dictionary.apply(text, bundleID: context)
         if settings.appendSpace && mode != .code { out += " " }
         lastText = out
         if settings.paste {
@@ -613,6 +631,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(info(status))
         if settings.localOnly {
             menu.addItem(info(local.locate().map { "Только локально · \($0.name)" } ?? "⚠️ Только локально, но локальная модель не установлена"))
+        } else if useServer && gemini.keyCount == 0 {
+            menu.addItem(info("Запасной путь Gemini · ключ не задан"))
         } else if gemini.keyCount == 0, let e = local.locate() {
             menu.addItem(info("Локально · \(e.name) (ключ Gemini не задан)"))
         } else if gemini.keyCount == 0 {
@@ -836,13 +856,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func retryFailed() {
         guard state == .idle else { return }
-        // Disk is authoritative across launches; memory is a fallback if the archive is unavailable.
-        var samples = unsavedAudio
-        if samples == nil, let url = RecordingStore.latest() {
-            samples = try? Audio.load(url)
-            if samples == nil { Log.write("retry: can't read \(url.lastPathComponent)") }
-        }
-        guard let audio = samples ?? failedAudio, !audio.isEmpty else { return }
+        guard let audio = RecordingStore.retrySamples(unsaved: unsavedAudio, failed: failedAudio), !audio.isEmpty else { return }
         session += 1
         state = .processing
         probeServer()
@@ -994,5 +1008,39 @@ func machineArch() -> String {
     uname(&info)
     return withUnsafePointer(to: &info.machine) {
         $0.withMemoryRebound(to: CChar.self, capacity: 256) { String(cString: $0) }
+    }
+}
+
+
+extension AppDelegate {
+    /// Exercise the real health deferral and Esc/retry state without recording or pasting.
+    static func testServerCancellation(_ server: DictationServer, audio: [Int16]) -> Bool {
+        let app = AppDelegate()
+        let settings = app.settings
+        let saved = (settings.localOnly, settings.serverEnabled, settings.audioFormat, settings.mode)
+        defer {
+            (settings.localOnly, settings.serverEnabled, settings.audioFormat, settings.mode) = saved
+            app.cancelServerRequests()
+        }
+        settings.localOnly = false
+        settings.serverEnabled = true
+        settings.audioFormat = "wav"
+        settings.mode = .email
+        app.server = server
+        app.context = "test.slow"
+        app.probeServer()
+        app.process(samples: audio, peak: Audio.peak(audio), released: Date())
+        guard app.afterServerHealth != nil, app.serverTask == nil else { return false }
+
+        let until = Date().addingTimeInterval(0.8)
+        while app.serverTask == nil && Date() < until {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        guard app.serverTask != nil, app.afterServerHealth == nil else { return false }
+        app.processingSince = .distantPast
+        guard app.keyPressed(53), app.state == .idle, app.failedAudio == audio, app.serverTask == nil else { return false }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        app.retryFailed()
+        return app.pendingAudio == audio && app.afterServerHealth != nil && app.state == .processing
     }
 }

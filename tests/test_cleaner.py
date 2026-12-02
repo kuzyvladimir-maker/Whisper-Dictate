@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import json
+import tempfile
+import threading
+import time
 import unittest
+from pathlib import Path
 
-from cleaner import TextCleaner
-from gemini_client import GeminiError
+from cleaner import _SYSTEM_PROMPT, TextCleaner
+from gemini_client import GeminiError, GeminiTextClient
+from vocabulary import Vocabulary
 
 
 class FakeGemini:
@@ -92,6 +98,100 @@ class CleanerTests(unittest.TestCase):
         raw = "Ну, мы вчера, ну, поговорили о сроках финальной поставки, ну вот"
         cleaned = "Мы вчера поговорили о сроках финальной поставки."
         self.assertTrue(TextCleaner._sane(raw, cleaned))
+
+    def test_original_prompt_example_passes_the_guard(self) -> None:
+        raw, cleaned = _SYSTEM_PROMPT.split("Пример 1.\n")[1].splitlines()[:2]
+        self.assertTrue(TextCleaner._sane(raw.removeprefix("Вход: <TRANSCRIPT>").removesuffix("</TRANSCRIPT>"),
+                                          cleaned.removeprefix("Выход: ")))
+
+    def test_end_numbers_are_preserved_or_normalized(self) -> None:
+        raw = "Согласуй договор с юристами и отправь отчет клиенту до 18:00."
+        for wrong in ("Согласуй договор с юристами и отправь отчет клиенту.",
+                      raw.replace("18:00", "19:00"), raw.replace("18:00", "18"),
+                      raw.replace("18:00", "18:00 и 20:00")):
+            self.assertFalse(TextCleaner._sane(raw, wrong))
+        raw = "Назначь финальную встречу с командой в пять тридцать."
+        self.assertTrue(TextCleaner._sane(raw, raw.replace("пять тридцать", "5:30")))
+        raw = "Зафиксируй остаток в размере двести сорок пять."
+        self.assertTrue(TextCleaner._sane(raw, raw.replace("двести сорок пять", "245")))
+        self.assertFalse(TextCleaner._sane(raw, raw.replace("двести сорок пять", "240")))
+
+    def test_equal_last_noun_cannot_mask_a_lost_sentence(self) -> None:
+        prefix = "Проверь цены для нашего рынка и обнови таблицу."
+        self.assertFalse(TextCleaner._sane(prefix + " Потом проверь цены для другого рынка и отправь таблицу.", prefix))
+
+    def test_short_ending_and_negation_are_required(self) -> None:
+        raw = "В конце встречи перечисли все пункты и скажи да."
+        self.assertFalse(TextCleaner._sane(raw, raw.replace(" да", "")))
+        raw = "В конце встречи не отправляй заметку заказчику сегодня."
+        self.assertFalse(TextCleaner._sane(raw, raw.replace(" не ", " ")))
+
+    def test_dictionary_equivalents_are_scoped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "dictionary.txt"
+            source.write_text("Facebook\nгит пуш = git push\n", encoding="utf-8")
+            pairs = [("фейсбук", "Facebook"), ("гит пуш", "git push"), ("телеграм", "Telegram")]
+            for spoken, written in pairs:
+                with self.subTest(term=written):
+                    raw = f"После согласования отправь готовый материал в {spoken}."
+                    expected = raw.replace(spoken, written)
+                    c = cleaner_with(FakeGemini(expected))
+                    c.vocabulary = Vocabulary(source)
+                    result = c.clean_detailed(raw)
+                    self.assertEqual(result.text, raw if written == "Telegram" else expected)
+
+    def test_parallel_cleanup_is_ordered_and_keeps_rejected_chunks(self) -> None:
+        barrier = threading.Barrier(2)
+        first = ("Проверь состояние тестовой сборки. " * 24).strip()
+        second = ("Подтверди результат проверки сервиса. " * 24).strip()
+        third = ("Запиши итог синтетического прогона. " * 24).strip()
+        raw = "\n".join((first, second, third))
+        first_started = threading.Event()
+
+        class ScriptedClient(GeminiTextClient):
+            def _post(self, model, key, body, timeout):
+                user = json.loads(body)["contents"][0]["parts"][0]["text"]
+                text = user.removeprefix("<TRANSCRIPT>").removesuffix("</TRANSCRIPT>").strip()
+                if "сборки" in text or "сервиса" in text:
+                    barrier.wait(0.7)
+                if "сборки" in text:
+                    first_started.set()
+                    time.sleep(0.08)
+                if "сервиса" in text:
+                    first_started.wait(0.5)
+                    result = "Обрыв."
+                else:
+                    result = text.replace("Проверь", "Проверь,").replace("Запиши", "Запиши,")
+                return 200, {"candidates": [{"content": {"parts": [{"text": result}]}, "finishReason": "STOP"}]}
+
+        client = ScriptedClient(["synthetic"])
+        result = cleaner_with(client).clean_detailed(raw, parallel=True)
+        self.assertEqual(result.status, "partial")
+        self.assertEqual(result.text, "\n".join((first.replace("Проверь", "Проверь,"), second,
+                                                       third.replace("Запиши", "Запиши,"))))
+
+    def test_parallel_cleanup_uses_one_deadline(self) -> None:
+        first = ("Проверь состояние тестовой сборки. " * 20).strip()
+        second = ("Подтверди результат проверки сервиса. " * 20).strip()
+        raw = first + "\n" + second
+        release = threading.Event()
+
+        class SlowChunk:
+            def generate(self, system, text, models, deadline_seconds):
+                if "сервиса" in text:
+                    release.wait(2)
+                return text.removeprefix("<TRANSCRIPT>").removesuffix("</TRANSCRIPT>").replace("Проверь", "Проверь,"), models[0]
+
+        start = time.monotonic()
+        try:
+            result = cleaner_with(SlowChunk()).clean_detailed(raw, parallel=True, deadline=start + 0.2)
+            elapsed = time.monotonic() - start
+        finally:
+            release.set()
+        self.assertEqual(result.status, "partial")
+        self.assertEqual(result.text, first.replace("Проверь", "Проверь,") + "\n" + second)
+        self.assertGreaterEqual(elapsed, 0.19)
+        self.assertLess(elapsed, 0.5)
 
     def test_meaningful_trailing_word_is_required(self) -> None:
         raw = "Перед публикацией сделай этот текст короче."

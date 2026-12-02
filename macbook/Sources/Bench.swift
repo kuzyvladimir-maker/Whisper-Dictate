@@ -29,9 +29,15 @@ enum CLI {
             let a = args[i]
             switch a {
             case "--bench", "--list-models", "--selftest", "--mic-test", "--aac-check", "--server-check": command = a
+            case "--server-http-host":
+                guard args.count <= 2 else { return 2 }
+                let value = args.count == 2 ? args[1] : Settings.shared.serverURL
+                guard let url = Settings.parseServerURL(value) else { return args.count == 2 ? 2 : 0 }
+                if url.scheme?.lowercased() == "http", let host = url.host { print(host.lowercased()) }
+                return 0
             case "--configure-server-url":
-                guard args.count == 2, let url = Settings.parseServerURL(args[1]) else {
-                    print("Ожидается адрес HTTP(S) сервера без пути и параметров")
+                guard args.count == 2, let url = Settings.bundledServerURL(args[1]) else {
+                    print("Нужен адрес сервера из сборки для HTTP или адрес HTTPS без пути и параметров")
                     return 2
                 }
                 do { try Settings.updateServerURL(url.absoluteString) } catch {
@@ -113,7 +119,7 @@ enum CLI {
 
     private static func serverClient(skipCleanup: Bool = false) -> DictationServer? {
         let settings = Settings.shared
-        guard let url = Settings.parseServerURL(settings.serverURL) else {
+        guard let url = Settings.bundledServerURL(settings.serverURL) else {
             print("server_url не задан или неверен")
             return nil
         }
@@ -170,7 +176,9 @@ enum CLI {
                                    app: nil, completion: done)
                 }.get()
                 print(dictation.timingLine)
-                let text = try dictation.response.deliveryText(mode: mode, peak: peak, seconds: seconds)
+                let delivered = try dictation.response.deliveryText(mode: mode, peak: peak, seconds: seconds)
+                dictionary.refresh()
+                let text = opts.dictionary ? dictionary.apply(delivered, bundleID: nil) : delivered
                 printBenchResult(file: file, start: start, engine: dictation.response.engineLabel, text: text, quiet: opts.quiet)
             } catch {
                 if case .failure = health {
@@ -503,10 +511,20 @@ enum CLI {
         }
         let attrs = try? FileManager.default.attributesOfItem(atPath: recDir.path)
         check("recording directory mode 0700", (attrs?[.posixPermissions] as? NSNumber)?.intValue == 0o700)
+        let failedClip: [Int16] = [123]
+        let unsavedClip: [Int16] = [456]
+        check("retry uses failed or unsaved audio before archive",
+              RecordingStore.retrySamples(unsaved: nil, failed: failedClip, in: recDir) == failedClip
+              && RecordingStore.retrySamples(unsaved: unsavedClip, failed: failedClip, in: recDir) == unsavedClip
+              && RecordingStore.retrySamples(unsaved: nil, failed: nil, in: recDir) == clip)
+        check("empty tap is filtered before recording archive",
+              !Audio.isDictation(seconds: 0.4, peak: 0.005)
+              && !Audio.isDictation(seconds: 0.29, peak: 0.2)
+              && Audio.isDictation(seconds: 0.3, peak: 0.006))
         _ = RecordingStore.save(clip, keep: 0, in: recDir)
         check("recording retention disabled", !RecordingStore.hasAny(in: recDir))
         for (name, passed) in SelftestURLProtocol.run() { check(name, passed) }
-        for (name, passed) in DictationServerSelftest.run(audio: wav) { check(name, passed) }
+        for (name, passed) in DictationServerSelftest.run(samples: tone) { check(name, passed) }
 
         let keys = Env.loadKeys()
         print("info gemini keys: \(keys.count)")

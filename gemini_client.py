@@ -69,17 +69,17 @@ class _Attempt:
 
 
 class GeminiTextClient:
-    """Bookkeeping (cooldowns, bans, round robin) happens only in the caller's thread;
-    worker threads just do HTTP over pooled keep-alive connections."""
+    """Share key/model cooldowns and a bounded HTTP pool across cleanup calls."""
 
     def __init__(self, keys: list[str] | None = None, log=None, hedge_after: float = 1.0) -> None:
         self.keys = list(keys) if keys is not None else load_keys()
         self.hedge_after = hedge_after
         self._log = log or (lambda msg: print(msg, file=sys.stderr, flush=True))
-        self._lock = threading.Lock()          # one generate() at a time
+        self._lock = threading.Lock()          # routing metadata only
         self._pool_lock = threading.Lock()
         self._idle: list[tuple[http.client.HTTPSConnection, float]] = []
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="gemini")
+        self._slots = threading.BoundedSemaphore(4)
         self._round_robin = 0
         self._cooldown: dict[str, float] = {}  # "model#idx" -> monotonic deadline
         self._banned: dict[int, float] = {}    # key idx -> monotonic deadline
@@ -153,8 +153,12 @@ class GeminiTextClient:
         """Runs in a worker thread."""
         path = f"/v1beta/models/{model}:generateContent"
         headers = {"Content-Type": "application/json", "x-goog-api-key": key}
+        deadline = time.monotonic() + timeout
         for attempt in (1, 2):
-            conn = self._checkout(timeout)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Gemini request deadline")
+            conn = self._checkout(remaining)
             try:
                 conn.request("POST", path, body=body, headers=headers)
                 resp = conn.getresponse()
@@ -213,29 +217,37 @@ class GeminiTextClient:
         if not self.keys:
             raise GeminiError("no Gemini keys")
         deadline = time.monotonic() + deadline_seconds
-        if not self._lock.acquire(timeout=deadline_seconds):
-            raise GeminiError("deadline waiting for Gemini client")
+        tried: set[str] = set()
+        in_flight: dict = {}
+        hedged = False
+        last_error = "rate limited"
+
+        def launch(att: _Attempt, *, hedge: bool = False) -> bool:
+            remaining = deadline - time.monotonic()
+            if remaining < 0.3 or not self._slots.acquire(timeout=0 if hedge else remaining):
+                return False
+            try:
+                with self._lock:
+                    body = self._body(att.model, system, text)
+                    self._round_robin = (att.idx + 1) % len(self.keys)
+                future = self._executor.submit(self._within_deadline, att, body, deadline)
+            except BaseException:
+                self._slots.release()
+                raise
+            future.add_done_callback(lambda _: self._slots.release())
+            tried.add(att.pair)
+            in_flight[future] = att
+            return True
+
         try:
-            tried: set[str] = set()
-            in_flight: dict = {}
-            hedged = False
-            last_error = "rate limited"
-
-            def launch(att: _Attempt) -> None:
-                tried.add(att.pair)
-                remaining = max(0.3, deadline - time.monotonic())
-                fut = self._executor.submit(self._post, att.model, self.keys[att.idx],
-                                            self._body(att.model, system, text), remaining)
-                in_flight[fut] = att
-
             while True:
                 if not in_flight:
-                    att = self._pick(models, tried)
+                    with self._lock:
+                        att = self._pick(models, tried)
                     if att is None:
                         raise GeminiError(last_error)
-                    if deadline - time.monotonic() < 0.3:
-                        raise GeminiError("deadline")
-                    launch(att)
+                    if not launch(att):
+                        raise GeminiError("deadline waiting for Gemini capacity")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise GeminiError(f"deadline {deadline_seconds:.1f}s")
@@ -247,21 +259,22 @@ class GeminiTextClient:
                 if not done:
                     if not hedged and time.monotonic() < deadline - 0.3:
                         busy = next(iter(in_flight.values()))
-                        # Hedge only on the cheap model (flash-lite, 500/day free) with another
-                        # key: never spend the quality model's 20/day on a duplicate.
                         cheap = next((m for m in models if "lite" in m), None)
-                        second = self._pick([cheap], tried, avoid_key=busy.idx) if cheap else None
+                        with self._lock:
+                            second = self._pick([cheap], tried, avoid_key=busy.idx) if cheap else None
                         hedged = True
-                        if second is not None:
-                            self._log(f"gemini: no answer after {self.hedge_after:.1f}s, hedging on "
-                                      f"{second.model} key#{second.idx + 1}")
-                            launch(second)
+                        if second is not None and launch(second, hedge=True):
+                            self._log(f"gemini: hedged on {second.model} key#{second.idx + 1}")
+                    else:
+                        hedged = True
                     continue
                 for fut in done:
                     att = in_flight.pop(fut)
-                    outcome = self._outcome(att, fut)
+                    with self._lock:
+                        outcome = self._outcome(att, fut)
                     if outcome[0] == "ok":
-                        self._round_robin = (att.idx + 1) % len(self.keys)
+                        if time.monotonic() >= deadline:
+                            raise GeminiError("deadline")
                         return outcome[1], att.model
                     if outcome[0] == "fatal" and not in_flight:
                         raise GeminiError(outcome[1])
@@ -269,7 +282,14 @@ class GeminiTextClient:
                         tried.discard(att.pair)
                     last_error = outcome[1]
         finally:
-            self._lock.release()
+            for future in in_flight:
+                future.cancel()
+
+    def _within_deadline(self, att: _Attempt, body: bytes, deadline: float) -> tuple[int, dict]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("deadline before Gemini request")
+        return self._post(att.model, self.keys[att.idx], body, remaining)
 
     def _outcome(self, att: _Attempt, fut) -> tuple[str, str]:
         """('ok', text) | ('retry', why) | ('retry_same', why) | ('fatal', why). Caller thread."""
@@ -284,7 +304,7 @@ class GeminiTextClient:
         message = str(err.get("message") or "")
         if status == 200:
             out, finish = self._parse(payload)
-            if not out and finish not in (None, "STOP"):
+            if finish not in (None, "STOP"):
                 return "retry", f"blocked ({finish})"
             return "ok", out
         if status == 429:

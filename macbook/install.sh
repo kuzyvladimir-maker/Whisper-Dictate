@@ -71,7 +71,11 @@ main() {
   # 3. Сборка под эту машину.
   local build_out
   build_out="$(mktemp -d)/$app_name.app"
-  bash "$src/build.sh" "$build_out"
+  if [ -n "$server_url" ]; then
+    bash "$src/build.sh" "$build_out" --server-url "$server_url"
+  else
+    bash "$src/build.sh" "$build_out" --use-configured-server-url
+  fi
   if [ -n "$server_url" ]; then
     if ! "$build_out/Contents/MacOS/WhisperDictateLite" --configure-server-url "$server_url"; then
       rm -rf "$(dirname "$build_out")"

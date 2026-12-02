@@ -2,7 +2,8 @@ import Foundation
 import Network
 
 enum DictationServerSelftest {
-    static func run(audio: Data) -> [(String, Bool)] {
+    static func run(samples: [Int16]) -> [(String, Bool)] {
+        let audio = Audio.wav(samples)
         guard let fixture = try? LoopbackDictationServer(audio: audio), let url = fixture.start() else {
             return [("server loopback listener", false)]
         }
@@ -30,16 +31,29 @@ enum DictationServerSelftest {
         let timed = dictate("test.slow", using: client)
         let elapsed = Date().timeIntervalSince(timeoutStart)
         let empty = try? dictate("test.empty", using: client).get()
-        let quiet = try? empty?.response.deliveryText(mode: .email, peak: 0.01, seconds: 2)
-        let emptyFallsBack: Bool
-        do {
-            _ = try empty?.response.deliveryText(mode: .email, peak: 0.02, seconds: 2)
-            emptyFallsBack = false
-        } catch DictationServerError.emptySpeech {
-            emptyFallsBack = true
-        } catch {
-            emptyFallsBack = false
+        let quiet = try? empty?.response.deliveryText(mode: .email, peak: 0.005, seconds: 2)
+        let emptyFallsBack = [(Float(0.015), 1.3), (Float(0.006), 0.3)].allSatisfy { peak, seconds in
+            do {
+                _ = try empty?.response.deliveryText(mode: .email, peak: peak, seconds: seconds)
+                return false
+            } catch DictationServerError.emptySpeech {
+                return true
+            } catch {
+                return false
+            }
         }
+
+        let httpErrors = [500, 503].allSatisfy { code in
+            if case .failure(.http(let status)) = dictate("test.\(code)", using: client) { return status == code }
+            return false
+        }
+        let invalidReplies = ["test.malformed", "test.echo"].allSatisfy { app in
+            if case .failure(.invalidResponse) = dictate(app, using: client) { return true }
+            return false
+        }
+        let safeURLs = ["http://100.127.0.1:8765", "http://imac.tail.ts.net", "http://localhost:8765", "https://example.com"]
+        let invalidURLs = ["http://100.128.0.1", "http://example.com", "http://100.012.0.1", "http://0x7f000001",
+                           "http://100.64.0.1:65536", "http://100.64.0.1?token=value", "http://user@100.64.0.1"]
 
         let cancellation = waitForCallback { done in
             let task = client.dictate(audio: audio, mime: "audio/wav", seconds: 2, mode: .email, app: "test.slow",
@@ -62,9 +76,19 @@ enum DictationServerSelftest {
             ("server auth without audio (ok / 401)", authOK && authDenied),
             ("server success (query, bearer, mime, raw body, response)", validResponse),
             ("server HTTP 401", postDenied),
+            ("server HTTP 500 / 503", httpErrors),
+            ("server malformed JSON / credential echo rejected", invalidReplies),
+            ("server URL rejects cleartext public and ambiguous addresses",
+             safeURLs.allSatisfy { Settings.parseServerURL($0) != nil }
+             && invalidURLs.allSatisfy { Settings.parseServerURL($0) == nil }),
+            ("server deadline covers cleanup and stays capped",
+             DictationServer.requestDeadline(base: Settings.minimumServerDeadline, audioSeconds: 10) >= 16
+             && DictationServer.requestDeadline(base: Settings.minimumServerDeadline, audioSeconds: 600) == 60),
             ("server deadline signals fallback", timedOut && elapsed >= 0.25 && elapsed < 1.5),
             ("server empty speech: silence / audible fallback", quiet == "" && emptyFallsBack),
             ("server request cancellation", cancelled),
+            ("app waits for health, Esc cancels, retry keeps the same audio",
+             AppDelegate.testServerCancellation(client, audio: samples)),
         ]
     }
 }
@@ -143,7 +167,16 @@ private final class LoopbackDictationServer {
             send(connection, status: "400 Bad Request", json: #"{"error":"invalid body"}"#)
             return
         }
-        let text = line.contains("app=test.empty") ? "" : "Синтетический ответ."
+        for code in [500, 503] where line.contains("app=test.\(code)") {
+            send(connection, status: "\(code) Test Error", json: #"{"error":"fixture"}"#)
+            return
+        }
+        if line.contains("app=test.malformed") {
+            send(connection, status: "200 OK", json: "{")
+            return
+        }
+        let text = line.contains("app=test.echo") ? token
+            : line.contains("app=test.empty") ? "" : "Синтетический ответ."
         let json = #"{"text":"\#(text)","raw_text":"","engine":"fake-v1","cleanup":"fake-clean","audio_seconds":2,"timing":{"decode":0.01,"asr":0.02,"clean":0.03,"total":0.06}}"#
         if line.contains("app=test.slow") {
             queue.asyncAfter(deadline: .now() + 1) { self.send(connection, status: "200 OK", json: json) }

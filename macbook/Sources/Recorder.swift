@@ -223,6 +223,12 @@ final class Recorder {
 }
 
 enum Audio {
+    static let minimumDictationSeconds = 0.3
+
+    static func isDictation(seconds: Double, peak: Float) -> Bool {
+        seconds >= minimumDictationSeconds && peak >= 0.006
+    }
+
     static func convert(_ buffer: AVAudioPCMBuffer, with conv: AVAudioConverter, endOfStream: Bool) -> [Int16]? {
         let ratio = Recorder.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 64)

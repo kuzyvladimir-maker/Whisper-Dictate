@@ -44,7 +44,7 @@ final class DictationServer {
 
         func deliveryText(mode: DictationMode, peak: Float, seconds: Double) throws -> String {
             let cleaned = Prompts.clean(text, mode: mode)
-            if cleaned.isEmpty && peak >= 0.02 && seconds >= 2 {
+            if cleaned.isEmpty && Audio.isDictation(seconds: seconds, peak: peak) {
                 throw DictationServerError.emptySpeech
             }
             return cleaned
@@ -93,12 +93,18 @@ final class DictationServer {
         }
     }
 
+    static func requestDeadline(base: TimeInterval, audioSeconds: Double) -> TimeInterval {
+        min(Settings.maximumServerDeadline, max(0.1, base + 0.12 * audioSeconds))
+    }
+
     @discardableResult
     func dictate(audio: Data, mime: String, seconds: Double, mode: DictationMode, app: String?,
                  completion: @escaping (Result<Dictation, DictationServerError>) -> Void) -> URLSessionTask {
-        let request = dictateRequest(mime: mime, mode: mode, app: app, authenticated: true, cleanup: cleanup)
+        let deadline = Self.requestDeadline(base: deadlineSeconds, audioSeconds: seconds)
+        var request = dictateRequest(mime: mime, mode: mode, app: app, authenticated: true, cleanup: cleanup)
+        // Leave time for response delivery. The server applies its own upper bound.
+        request.setValue(String(Int(max(0.001, deadline - 2) * 1000)), forHTTPHeaderField: "X-Dictation-Budget-MS")
         let start = DispatchTime.now()
-        let deadline = min(20, max(0.1, deadlineSeconds + 0.05 * seconds))
         return transport.send(request, audio: audio, within: deadline) { result in
             let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e9
             completion(result.flatMap { data, status in
@@ -183,8 +189,8 @@ private final class DictationServerTransport: NSObject, URLSessionTaskDelegate, 
         config.urlCredentialStorage = nil
         config.connectionProxyDictionary = [:]
         config.waitsForConnectivity = false
-        config.timeoutIntervalForRequest = 20
-        config.timeoutIntervalForResource = 20
+        config.timeoutIntervalForRequest = Settings.maximumServerDeadline
+        config.timeoutIntervalForResource = Settings.maximumServerDeadline
         session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
     }
 
@@ -267,6 +273,7 @@ private final class DictationServerTransport: NSObject, URLSessionTaskDelegate, 
 extension DictationServerTransport: URLSessionDataDelegate {
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         queue.async {
+            self.pending[dataTask.taskIdentifier]?.connectDeadline?.cancel()
             self.pending[dataTask.taskIdentifier]?.data.append(data)
         }
     }

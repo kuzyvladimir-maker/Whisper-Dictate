@@ -82,24 +82,25 @@ the last application where dictation was started.
 
 Lite отправляет запись по Tailscale на iMac. GigaAM v3 распознаёт её локально,
 затем применяются фильтр слов-паразитов и общий словарь. Для запуска нужны
-Python 3.11+, установленный `transcribe-cli` и модель `gigaam-v3-e2e-rnnt`.
+системный `/usr/bin/python3` (Python 3.9+), установленный `transcribe-cli` и модель `gigaam-v3-e2e-rnnt`.
 При сбое GigaAM сервер использует `whisper-cli` с `ggml-large-v3-turbo.bin`, если
 оба файла доступны в `vendor/whisper.cpp` (в `build/bin/` и `models/` соответственно).
 
 ```bash
-.venv/bin/python dictation_server.py --check
-.venv/bin/python dictation_server.py --print-url
-.venv/bin/python dictation_server.py
+/usr/bin/python3 dictation_server.py --check
+/usr/bin/python3 dictation_server.py --print-url
+/usr/bin/python3 dictation_server.py
 ```
 
 `--check` проверяет возможность занять порт, доступ к токену и прогрев ASR.
 Настройки читаются из `config.json` и `config.local.json`. По умолчанию сервер
 слушает `127.0.0.1` и обнаруженный IPv4 Tailscale на порту 8765.
 Адрес и порт можно переопределить через `server_bind`/`server_port` или
-`--bind`/`--port`. Если адрес Tailscale недоступен при запуске, сервер слушает
-localhost. `--bind 127.0.0.1` включает этот режим явно.
-Если `--check` видит адрес Tailscale, а запрос с другого устройства зависает,
-проверьте входящие подключения для интерпретатора из `.venv` в брандмауэре macOS.
+`--bind`/`--port`. Если интерфейс Tailscale ещё недоступен, запуск завершится
+ошибкой, и LaunchAgent повторит попытку. Для работы только через localhost
+укажите `--bind 127.0.0.1` или `"server_bind": "127.0.0.1"` в настройках.
+Если `--check` проходит, а запрос с другого устройства зависает, проверьте
+входящие подключения для системного Python в брандмауэре macOS.
 
 - `GET /v1/health` без авторизации возвращает `ok`, `engine` и `version: 1`.
 - `POST /v1/dictate?mode=normal&cleanup=1` принимает сырые `audio/wav` или `audio/aac`
@@ -108,8 +109,10 @@ localhost. `--bind 127.0.0.1` включает этот режим явно.
   запасному движку Whisper.
 - Ответ содержит `text`, `raw_text`, `engine`, `cleanup`, `audio_seconds`
   и `timing` (`decode`, `asr`, `clean`, `total` в секундах). `cleanup`
-  содержит имя модели Gemini либо `none`, `skipped`, `failed` или `rejected`.
-  При ошибке Gemini или потере концовки сервер возвращает локально обработанный текст.
+  содержит имя модели Gemini, `gemini-mixed`, `partial`, `none`, `skipped`,
+  `failed` или `rejected`. Длинный текст в обычном режиме может чиститься
+  фрагментами с общим сроком и сохранением порядка. При тайм-ауте или
+  отклонении фрагмента сервер оставляет его локальный текст.
 
 Токен создаётся в `~/.config/whisper-dictate/server.token` с правами `600`.
 Передайте его в настройки Lite через защищённый канал. Временное аудио удаляется
@@ -119,7 +122,8 @@ localhost. `--bind 127.0.0.1` включает этот режим явно.
 передать отдельный токен через `WHISPER_DICTATE_SERVER_TOKEN`.
 
 `bash server/install_server.sh` загружает отдельный LaunchAgent
-`com.whisperdictate.server` с журналом `~/Library/Logs/WhisperDictateServer.log`.
+`com.whisperdictate.server` с журналом `~/Library/Logs/WhisperDictateServer.log`. Интерпретатор можно
+переопределить через переменную `PYTHON`.
 `bash server/uninstall_server.sh` выгружает его и удаляет plist.
 
 ## Development checks

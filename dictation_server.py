@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import errno
 import hmac
 import ipaddress
 import json
@@ -40,8 +39,16 @@ ENGINE = "gigaam-v3-e2e-rnnt"
 FALLBACK_ENGINE = "large-v3-turbo"
 MAX_AUDIO_BYTES = 64 * 1024 * 1024
 UPLOAD_TIMEOUT = 30.0
+HEADER_TIMEOUT = 5.0
+REQUEST_TIMEOUT = 56.0
+ASR_QUEUE_TIMEOUT = 3.0
+MAX_CONNECTIONS = 12
 LOG = logging.getLogger("dictation_server")
 FORMATS = {"audio/wav": ".wav", "audio/aac": ".aac"}
+
+
+class TailnetUnavailable(ValueError):
+    pass
 
 
 class RequestError(Exception):
@@ -80,7 +87,7 @@ def bind_addresses(configured: str | None) -> list[str]:
         ).strip()
         return [LOCALHOST, _tailnet_address(detected)]
     except (OSError, subprocess.SubprocessError, ValueError):
-        return [LOCALHOST]
+        raise TailnetUnavailable("Tailscale IPv4 unavailable; retry when the interface is ready") from None
 
 
 def _validate_token(value: str) -> str:
@@ -163,7 +170,7 @@ def _normalize_converter_header(path: Path) -> None:
             wav.write(b"\x01\0")
 
 
-def decode_audio(source: Path, target: Path, mime: str) -> tuple[Path, float]:
+def decode_audio(source: Path, target: Path, mime: str, deadline: float) -> tuple[Path, float]:
     if mime == "audio/wav":
         with source.open("rb") as audio:
             magic = audio.read(12)
@@ -175,14 +182,17 @@ def decode_audio(source: Path, target: Path, mime: str) -> tuple[Path, float]:
             return source, duration
     else:
         _validate_adts(source)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RequestError(503, "processing deadline exceeded")
     try:
         converted = subprocess.run(
             [AFCONVERT, "-f", "WAVE", "-d", "LEI16@16000", "--mix", "-c", "1", "--no-filler",
              str(source), str(target)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=UPLOAD_TIMEOUT,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=min(UPLOAD_TIMEOUT, remaining),
         )
     except subprocess.TimeoutExpired as exc:
-        raise RequestError(400, "audio decoding timed out") from exc
+        raise RequestError(503, "audio decoding timed out") from exc
     if converted.returncode:
         raise RequestError(400, "invalid audio")
     _normalize_converter_header(target)
@@ -230,15 +240,17 @@ class LocalEngine:
                     pass
         return False
 
-    def transcribe(self, audio: Path, lang: str | None) -> WhisperResponse:
+    def transcribe(self, audio: Path, lang: str | None, deadline: float) -> WhisperResponse:
         # DictationPipeline holds the ASR lock while selecting the fallback language.
         if self.fallback is not None:
             self.fallback.language = lang.split("-")[0].lower() if lang else self.language
         try:
             if self.primary is not None:
-                return self.primary.transcribe_detailed(audio)
+                return self.primary.transcribe_detailed(audio, deadline=deadline)
             if self.fallback is not None:
-                return replace(self.fallback.transcribe_detailed(audio), audio_peak=_wav_peak(audio))
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    return replace(self.fallback.transcribe_detailed(audio, timeout=remaining), audio_peak=_wav_peak(audio))
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             raise RequestError(503, "recognition engine unavailable") from exc
         raise RequestError(503, "recognition engine unavailable")
@@ -267,11 +279,11 @@ class DictationPipeline:
 
     def dictate(
         self, source: Path, mime: str, mode: str, cleanup: bool, app: str | None, lang: str | None,
-        timing: dict,
+        timing: dict, deadline: float,
     ) -> dict:
         started = time.monotonic()
         try:
-            audio, seconds = decode_audio(source, source.parent / "decoded.wav", mime)
+            audio, seconds = decode_audio(source, source.parent / "decoded.wav", mime, deadline)
         finally:
             timing["decode"] = time.monotonic() - started
         try:
@@ -279,8 +291,13 @@ class DictationPipeline:
             try:
                 response = WhisperResponse("", self.engine.model_id)  # Valid WAV with zero frames.
                 if seconds:
-                    with self.asr_lock:
-                        response = self.engine.transcribe(audio, lang)
+                    remaining = min(ASR_QUEUE_TIMEOUT, deadline - time.monotonic())
+                    if remaining <= 0 or not self.asr_lock.acquire(timeout=remaining):
+                        raise RequestError(503, "recognition engine busy or deadline exceeded")
+                    try:
+                        response = self.engine.transcribe(audio, lang, deadline)
+                    finally:
+                        self.asr_lock.release()
             finally:
                 timing["asr"] = time.monotonic() - started
         finally:
@@ -295,7 +312,8 @@ class DictationPipeline:
         if cleanup and text:
             started = time.monotonic()
             try:
-                result = self.cleaner.clean_detailed(text, "gemini", app, mode=mode)
+                result = self.cleaner.clean_detailed(text, "gemini", app, mode=mode,
+                                                     deadline=deadline, parallel=True)
                 text = result.text
                 status = result.model if result.status == "accepted" else result.status
             except Exception:
@@ -307,9 +325,57 @@ class DictationPipeline:
 
 
 class DictationHandler(BaseHTTPRequestHandler):
-    def setup(self) -> None:
-        super().setup()
-        self.connection.settimeout(UPLOAD_TIMEOUT)
+    protocol_version = "HTTP/1.1"
+
+    def handle_one_request(self) -> None:
+        # A socket inactivity timeout alone lets a client trickle headers indefinitely.
+        guard = threading.Lock()
+        active = True
+        expired = False
+
+        def expire():
+            nonlocal expired
+            with guard:
+                if active:
+                    expired = True
+                    try:
+                        self.connection.shutdown(socket.SHUT_RD)
+                    except OSError:
+                        pass
+
+        def stop() -> bool:
+            nonlocal active
+            with guard:
+                active = False
+                timer.cancel()
+                return expired
+
+        self.connection.settimeout(HEADER_TIMEOUT)
+        timer = threading.Timer(HEADER_TIMEOUT, expire)
+        timer.daemon = True
+        self._stop_header_timer = stop
+        timer.start()
+        try:
+            super().handle_one_request()
+        finally:
+            stop()
+
+    def parse_request(self) -> bool:
+        parsed = super().parse_request()
+        if self._stop_header_timer():
+            self.close_connection = True
+            return False
+        self.connection.settimeout(HEADER_TIMEOUT)  # also bounds stalled response writes
+        return parsed
+
+    def handle_expect_100(self) -> bool:
+        try:
+            self._parameters()
+            self._request_budget()
+        except RequestError as exc:
+            self._reply(exc.status, {"error": str(exc)})
+            return False
+        return super().handle_expect_100()
 
     def log_message(self, *_args) -> None:
         pass  # Never echo request lines, URLs, or parse errors.
@@ -323,11 +389,17 @@ class DictationHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if status >= 400 or self.close_connection:
+            self.close_connection = True
+            self.send_header("Connection", "close")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
 
     def do_GET(self) -> None:
+        if self.headers.get_all("Transfer-Encoding") or self.headers.get_all("Content-Length") not in (None, ["0"]):
+            self._reply(400, {"error": "unexpected request body"})
+            return
         if self.path.partition("?")[0] == "/v1/health":
             self._reply(200, {"ok": True, "engine": self.server.pipeline.engine.model_id, "version": 1})
         else:
@@ -362,8 +434,16 @@ class DictationHandler(BaseHTTPRequestHandler):
             raise RequestError(400, "invalid dictation parameters")
         return mime, length, mode, cleanup == "1", app or None, lang or None
 
-    def _receive_audio(self, path: Path, length: int) -> None:
-        deadline = time.monotonic() + UPLOAD_TIMEOUT
+    def _request_budget(self) -> float:
+        budgets = self.headers.get_all("X-Dictation-Budget-MS")
+        if budgets is None:
+            return REQUEST_TIMEOUT
+        if len(budgets) != 1 or re.fullmatch(r"[1-9][0-9]{0,4}", budgets[0]) is None:
+            raise RequestError(400, "invalid dictation budget")
+        return min(REQUEST_TIMEOUT, int(budgets[0]) / 1000)
+
+    def _receive_audio(self, path: Path, length: int, deadline: float) -> None:
+        deadline = min(deadline, time.monotonic() + UPLOAD_TIMEOUT)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as audio:
             remaining = length
@@ -374,13 +454,13 @@ class DictationHandler(BaseHTTPRequestHandler):
                 self.connection.settimeout(seconds_left)
                 try:
                     chunk = self.rfile.read1(min(remaining, 65536))
-                except TimeoutError as exc:
+                except (socket.timeout, TimeoutError) as exc:
                     raise RequestError(400, "audio upload timed out") from exc
                 if not chunk:
                     raise RequestError(400, "incomplete audio upload")
                 audio.write(chunk)
                 remaining -= len(chunk)
-        self.connection.settimeout(UPLOAD_TIMEOUT)
+        self.connection.settimeout(HEADER_TIMEOUT)
 
     def do_POST(self) -> None:
         started = time.monotonic()
@@ -390,10 +470,11 @@ class DictationHandler(BaseHTTPRequestHandler):
         timing = dict(decode=0.0, asr=0.0, clean=0.0)
         try:
             mime, size, mode, cleanup, app, lang = self._parameters()
+            deadline = started + self._request_budget()
             with tempfile.TemporaryDirectory(prefix="dictation-") as tmp:
                 source = Path(tmp) / ("upload" + FORMATS[mime])
-                self._receive_audio(source, size)
-                result = self.server.pipeline.dictate(source, mime, mode, cleanup, app, lang, timing)
+                self._receive_audio(source, size, deadline)
+                result = self.server.pipeline.dictate(source, mime, mode, cleanup, app, lang, timing, deadline)
             duration, engine = result["audio_seconds"], result["engine"]
             status = 200
         except RequestError as exc:
@@ -411,10 +492,28 @@ class DictationHandler(BaseHTTPRequestHandler):
 class DictationHTTPServer(ThreadingHTTPServer):
     daemon_threads = False
 
-    def __init__(self, address: tuple[str, int], token: str, pipeline: DictationPipeline) -> None:
+    def __init__(self, address: tuple[str, int], token: str, pipeline: DictationPipeline,
+                 slots: threading.BoundedSemaphore | None = None) -> None:
         self.bearer = ("Bearer " + _validate_token(token)).encode("ascii")
         self.pipeline = pipeline
+        self.slots = slots if slots is not None else threading.BoundedSemaphore(MAX_CONNECTIONS)
         super().__init__(address, DictationHandler)
+
+    def process_request(self, request, client_address) -> None:
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
 
     def handle_error(self, request, client_address) -> None:
         pass  # Suppress tracebacks with paths, headers, or backend diagnostics.
@@ -439,25 +538,17 @@ def main() -> int:
         if not 1 <= port <= 65535:
             raise ValueError("invalid server port")
         if args.print_url:
-            # The configured address can be offline. Prefer it only when it is local.
             address = addresses[-1]
-            if address != LOCALHOST:
-                with socket.socket() as probe:
-                    try:
-                        probe.bind((address, 0))
-                    except OSError:
-                        address = LOCALHOST
+            with socket.socket() as probe:
+                probe.bind((address, 0))
             print(f"http://{address}:{port}")
             return 0
         token_override = os.environ.get("WHISPER_DICTATE_SERVER_TOKEN")
         token = load_token() if token_override is None else _validate_token(token_override)
         pipeline = DictationPipeline.from_config(config)
+        slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
         for address in addresses:
-            try:
-                listeners.append(DictationHTTPServer((address, port), token, pipeline))
-            except OSError as exc:
-                if address == LOCALHOST or exc.errno != errno.EADDRNOTAVAIL:
-                    raise
+            listeners.append(DictationHTTPServer((address, port), token, pipeline, slots))
         stopping = threading.Event()
         for signum in (signal.SIGTERM, signal.SIGINT):
             signal.signal(signum, lambda *_: stopping.set())
@@ -479,6 +570,9 @@ def main() -> int:
             for thread in threads:
                 thread.join()
         return 0
+    except TailnetUnavailable as exc:
+        LOG.error("%s", exc)
+        return 1
     except (OSError, ValueError, TypeError):
         LOG.error("server startup failed (configuration, token, or listener)")
         return 1

@@ -12,8 +12,13 @@ SOURCES=(main.py paste.py recorder.py transcriber.py vocabulary.py whisper_serve
 "$PYTHON" -m py_compile "${SOURCES[@]}"
 "$PYTHON" -m ruff check "${SOURCES[@]}" tests
 "$PYTHON" -m unittest discover -s tests -v
+if [[ "$(uname -s)" == Darwin ]]; then
+  for suite in dictation_server cleaner gemini_client; do
+    /usr/bin/python3 -m unittest discover -s tests -p "test_${suite}.py" -v
+  done
+fi
 for script in install.sh build_app.sh build_pkg.sh uninstall.sh control.sh check.sh \
-              server/install_server.sh server/uninstall_server.sh; do
+              server/install_server.sh server/uninstall_server.sh macbook/install.sh macbook/build.sh; do
   bash -n "$script"
 done
 jq empty config.json karabiner/whisper_fn_to_f18.template.json

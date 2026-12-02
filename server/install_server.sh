@@ -3,7 +3,8 @@ set -euo pipefail
 umask 077
 
 project="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-python="$project/.venv/bin/python"
+python="${PYTHON:-/usr/bin/python3}"
+python="$(command -v "$python")" || { echo "Python interpreter not found" >&2; exit 1; }
 agent="com.whisperdictate.server"
 domain="gui/$(id -u)"
 agents="$HOME/Library/LaunchAgents"
@@ -34,7 +35,8 @@ with Path(output).open("wb") as stream:
         "WorkingDirectory": project,
         "RunAtLoad": True,
         "KeepAlive": True,
-        "ExitTimeOut": 240,
+        "ThrottleInterval": 10,
+        "ExitTimeOut": 130,
         "StandardOutPath": log,
         "StandardErrorPath": log,
     }, stream)

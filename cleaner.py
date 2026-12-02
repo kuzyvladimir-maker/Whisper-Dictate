@@ -9,6 +9,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import NamedTuple
 
 from gemini_client import ENV_FILE, GeminiError, GeminiTextClient, load_keys
@@ -65,43 +66,156 @@ def _strip_think_blocks(text: str) -> str:
     return text.strip()
 
 
-def _ending_words(text: str) -> list[str]:
+_NUMBER_WORDS = {
+    **{word: i for i, word in enumerate(
+        "ноль один два три четыре пять шесть семь восемь девять десять одиннадцать двенадцать "
+        "тринадцать четырнадцать пятнадцать шестнадцать семнадцать восемнадцать девятнадцать".split()
+    )},
+    **{word: i * 10 for i, word in enumerate(
+        "двадцать тридцать сорок пятьдесят шестьдесят семьдесят восемьдесят девяносто".split(), 2
+    )},
+    **{word: i * 100 for i, word in enumerate(
+        "сто двести триста четыреста пятьсот шестьсот семьсот восемьсот девятьсот".split(), 1
+    )},
+    "нуль": 0, "одна": 1, "две": 2,
+}
+_NUMBER = r"(?<!\w)(?:[+−-]?\d+(?:[:.,]\d+)*)(?!\w)"
+_TOKENS = re.compile(_NUMBER + r"|[^\W_]+")
+_FILLER_TAIL = re.compile(
+    r"(?:,\s*(?:короче|там|значит)|(?:^|[\s,])(?:как бы|типа|вот|ну))[.!?…,\s]*$"
+)
+_INFLECTIONS = frozenset(("а", "ам", "ах", "е", "ей", "и", "ий", "им", "ой",
+                          "ом", "у", "ы", "ый", "ым", "ых", "ая", "ое", "ую", "ые", "яя", "юю"))
+_SPOKEN_TERMS = {
+    "facebook": r"\bфейсбук\b",
+    "telegram": r"\bтелеграмм?\b",
+    "git push": r"\bгит[\s-]+пуш\b",
+}
+_CHUNK_WORDS = 100
+_PARALLEL_THRESHOLD = 150
+_MAX_CHUNKS = 3
+_CLEANUP_WORKERS = 2
+
+
+def _cardinal(words: list[str], joins: list[bool], start: int) -> tuple[int, int]:
+    value = 0
+    end = start
+    place = 1000
+    while end < len(words) and (end == start or joins[end]):
+        number = _NUMBER_WORDS.get(words[end])
+        if number is None or number >= place:
+            break
+        value += number
+        end += 1
+        place = 100 if number >= 100 else 10 if number >= 20 else 0
+        if place == 0:
+            break
+    return value, end
+
+
+def _normalized_words(text: str, terms: list[str]) -> list[str]:
     text = strip_fillers(text, strip_trailing=False).casefold().replace("ё", "е")
-    # A bare terminal "короче" or "там" can carry meaning.
-    text = re.sub(r"(?:,\s*(?:ну|вот|короче|там)|\s+ну\s+вот)[.!?…\s]*$", "", text)
-    # The code mode can turn a spoken extension or separator into punctuation.
     text = re.sub(r"\bточка\s+пай\b", ".py", text)
     text = re.sub(r"\b(?:нижнее подчеркивание|слэш)\b", " ", text)
-    return re.findall(r"[^\W\d_]{3,}", text)
+    for term in terms:
+        canonical = term.casefold().strip()
+        if canonical in _SPOKEN_TERMS:
+            text = re.sub(_SPOKEN_TERMS[canonical], canonical, text)
+    while match := _FILLER_TAIL.search(text):
+        text = text[:match.start()]
+    matches = list(_TOKENS.finditer(text))
+    tokens = [match.group() for match in matches]
+    joins = [False] + [
+        text[matches[i - 1].end():matches[i].start()].strip(" \t") == ""
+        for i in range(1, len(matches))
+    ]
+    words = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token not in _NUMBER_WORDS:
+            words.append(token.replace("−", "-").replace(",", "."))
+            index += 1
+            continue
+        value, end = _cardinal(tokens, joins, index)
+        if end < len(tokens) and joins[end] and tokens[end] in ("тысяча", "тысячи", "тысяч"):
+            end += 1
+            rest = 0
+            if end < len(tokens) and joins[end]:
+                rest, end = _cardinal(tokens, joins, end)
+            value = value * 1000 + rest
+        if (index and joins[index] and tokens[index - 1] in ("в", "к", "до", "после", "с") and value <= 23
+                and end < len(tokens) and joins[end] and tokens[end] in _NUMBER_WORDS):
+            minutes, minute_end = _cardinal(tokens, joins, end)
+            if (minutes == 0 and minute_end < len(tokens) and joins[minute_end]
+                    and 0 <= _NUMBER_WORDS.get(tokens[minute_end], 10) < 10):
+                minutes = _NUMBER_WORDS[tokens[minute_end]]
+                minute_end += 1
+            if 0 <= minutes < 60:
+                words.append(f"{value}:{minutes:02}")
+                index = minute_end
+                continue
+        if words and joins[index] and words[-1] == "минус":
+            words[-1] = f"-{value}"
+        else:
+            words.append(str(value))
+        index = end
+    return words
 
 
 def _same_ending_word(raw: str, cleaned: str) -> bool:
     if raw == cleaned:
         return True
-    # A conservative Russian inflection tolerance: keep a common stem and
-    # allow up to two changed terminal letters on each side.
-    if not re.fullmatch(r"[а-я]+", raw) or not re.fullmatch(r"[а-я]+", cleaned):
+    return any(
+        raw.endswith(suffix) and len(raw) - len(suffix) >= 3
+        and cleaned.startswith(stem := raw[:-len(suffix)])
+        and cleaned[len(stem):] in _INFLECTIONS
+        for suffix in _INFLECTIONS
+    )
+
+
+def _preserves_ending(raw: str, cleaned: str, terms: list[str]) -> bool:
+    original = _normalized_words(raw, terms)
+    candidate = _normalized_words(cleaned, terms)
+
+    def numbers(words):
+        return [word for word in words if re.search(r"\d", word)]
+
+    def negations(words):
+        return sum(word in ("не", "ни", "нет", "нельзя", "без") for word in words[-8:])
+
+    if numbers(original) != numbers(candidate) or negations(original) != negations(candidate):
         return False
-    stem_length = max(3, max(len(raw), len(cleaned)) - 2)
-    return len(min(raw, cleaned, key=len)) >= stem_length and raw[:stem_length] == cleaned[:stem_length]
+
+    def anchors(words):
+        # Match a consecutive suffix. Short grammatical words can change, but keep
+        # negations and the final word, even when it is only one or two letters.
+        return [word for word in words[:-1] if len(word) >= 3 or word in ("не", "ни")] + words[-1:]
+
+    wanted = anchors(original)
+    tail = wanted[-3:]
+    if len(tail) == 3 and any(wanted[i:i + 3] == tail for i in range(len(wanted) - 3)):
+        tail = wanted[-8:]
+    out = anchors(candidate)
+    return len(out) >= len(tail) and all(
+        _same_ending_word(a, out[-i]) for i, a in enumerate(reversed(tail), 1)
+    )
 
 
-def _preserves_ending(raw: str, cleaned: str) -> bool:
-    anchors = _ending_words(raw)[-3:]
-    if not anchors:
-        return True
-    tail = _ending_words(cleaned)
-    # Check the last anchor near the end first, then an earlier anchor in
-    # order. Words repeated far back in the output cannot stand in for the tail.
-    for end in range(len(tail) - 1, max(-1, len(tail) - 4), -1):
-        if _same_ending_word(anchors[-1], tail[end]):
-            if len(anchors) == 1 or any(
-                _same_ending_word(anchor, word)
-                for anchor in anchors[:-1]
-                for word in tail[max(0, end - 6):end]
-            ):
-                return True
-    return False
+def _cleanup_chunks(text: str) -> list[str]:
+    words = list(re.finditer(r"\S+", text))
+    if len(words) < _PARALLEL_THRESHOLD:
+        return [text]
+    count = min(_MAX_CHUNKS, (len(words) + _CHUNK_WORDS - 1) // _CHUNK_WORDS)
+    edges = [0]
+    for part in range(1, count):
+        target = part * len(words) // count
+        near = range(target - 25, target + 26)
+        sentence_ends = [i for i in near if words[i - 1].group().endswith((".", "!", "?", "…"))]
+        split = min(sentence_ends, key=lambda i: abs(i - target), default=target)
+        edges.append(words[split].start())
+    edges.append(len(text))
+    return [text[edges[i]:edges[i + 1]] for i in range(len(edges) - 1)]
 
 
 class CleanupResult(NamedTuple):
@@ -124,6 +238,8 @@ class TextCleaner:
         self._gemini: GeminiTextClient | None = None
         self._gemini_env_mtime: float | None = None
         self._client_lock = threading.Lock()
+        self._cleanup_workers = ThreadPoolExecutor(max_workers=_CLEANUP_WORKERS, thread_name_prefix="cleanup")
+        self._cleanup_slots = threading.BoundedSemaphore(_CLEANUP_WORKERS)
         self._log = log if log is not None else lambda msg: print(msg, file=sys.stderr, flush=True)
         self.last_model: str | None = None
 
@@ -185,7 +301,8 @@ class TextCleaner:
         return result.text, result.backend
 
     def clean_detailed(
-        self, text: str, backend: str | None = None, context: str | None = None, *, mode: str | None = None,
+        self, text: str, backend: str | None = None, context: str | None = None, *,
+        mode: str | None = None, deadline: float | None = None, parallel: bool = False,
     ) -> CleanupResult:
         use = backend or self.backend
         mode = mode or self.mode
@@ -199,24 +316,87 @@ class TextCleaner:
             min_words = 1
         if not words or words < min_words:
             return CleanupResult(text, "skipped")
+        if use == "gemini":
+            limit = time.monotonic() + min(10.0, float(self.config.get("cleanup_gemini_timeout", 4.0)) + words / 150)
+            deadline = limit if deadline is None else min(deadline, limit)
+            chunks = _cleanup_chunks(text) if parallel and mode == "normal" else [text]
+            if len(chunks) > 1:
+                return self._clean_parallel(chunks, context, deadline)
+        result = self._clean_one(text, use, context, mode, deadline)
+        if result.model is not None:
+            self.last_model = result.model
+        return result
+
+    def _clean_one(self, text: str, use: str, context: str | None, mode: str,
+                   deadline: float | None) -> CleanupResult:
         model = None
         try:
             if use == "local":
                 cleaned = self._clean_local(text)
             elif use == "gemini":
-                cleaned, model = self._clean_gemini(text, context, mode)
+                if deadline is None or time.monotonic() >= deadline:
+                    return CleanupResult(text, "failed")
+                cleaned, model = self._clean_gemini(text, context, mode, deadline)
+                if time.monotonic() >= deadline:
+                    return CleanupResult(text, "failed")
             else:
                 cleaned = self._clean_claude(text)
         except Exception:
             self._log(f"cleaner: {use} failed; keeping raw text")
             return CleanupResult(text, "failed")
         cleaned = _strip_think_blocks(cleaned).strip()
-        if not self._sane(text, cleaned):
+        terms = self.vocabulary.all_terms(context) if self.vocabulary is not None else []
+        # Explicit replacement rules are also valid equivalences for the comparison.
+        comparable = self.vocabulary.apply(text, context) if self.vocabulary is not None else text
+        if not self._sane(comparable, cleaned, terms):
             self._log(f"cleaner: {use} output rejected; keeping raw text")
             return CleanupResult(text, "rejected")
-        if model is not None:
-            self.last_model = model
+        if deadline is not None and time.monotonic() >= deadline:
+            return CleanupResult(text, "failed")
         return CleanupResult(cleaned, "accepted", use, model)
+
+    def _clean_parallel(self, chunks: list[str], context: str | None, deadline: float) -> CleanupResult:
+        results = [CleanupResult(chunk, "failed") for chunk in chunks]
+        pending = {}
+        next_chunk = 0
+        while time.monotonic() < deadline:
+            while next_chunk < len(chunks) and self._cleanup_slots.acquire(blocking=False):
+                try:
+                    future = self._cleanup_workers.submit(
+                        self._clean_one, chunks[next_chunk], "gemini", context, "normal", deadline,
+                    )
+                except BaseException:
+                    self._cleanup_slots.release()
+                    raise
+                future.add_done_callback(lambda _: self._cleanup_slots.release())
+                pending[future] = next_chunk
+                next_chunk += 1
+            if not pending:
+                break
+            done, _ = wait(pending, timeout=max(0, deadline - time.monotonic()), return_when=FIRST_COMPLETED)
+            for future in done:
+                index = pending.pop(future)
+                try:
+                    results[index] = future.result()
+                except Exception:
+                    self._log("cleaner: chunk failed; keeping raw text")
+        for future in pending:
+            future.cancel()
+
+        accepted = [result for result in results if result.status == "accepted"]
+        if not accepted:
+            status = "rejected" if all(result.status == "rejected" for result in results) else "failed"
+            return CleanupResult("".join(chunks), status)
+        model = accepted[-1].model
+        self.last_model = model
+        text = "".join(
+            result.text + chunks[i][len(chunks[i].rstrip()):] if result.status == "accepted" else chunks[i]
+            for i, result in enumerate(results)
+        )
+        if len(accepted) != len(chunks):
+            return CleanupResult(text, "partial", "gemini")
+        models = {result.model for result in accepted}
+        return CleanupResult(text, "accepted", "gemini", model if len(models) == 1 else "gemini-mixed")
 
     def warmup(self) -> None:
         """Подгрузить модель / открыть соединение, пока пользователь ещё говорит."""
@@ -270,7 +450,7 @@ class TextCleaner:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
         return str((payload.get("message") or {}).get("content") or "")
 
-    def _clean_gemini(self, text: str, context: str | None, mode: str) -> tuple[str, str]:
+    def _clean_gemini(self, text: str, context: str | None, mode: str, deadline: float) -> tuple[str, str]:
         """Only the finished transcript goes to Google; audio stays on the Mac.
         Hard deadline (default 4 s, a little more for long texts): past it the caller
         keeps the raw text, so a dictation never hangs on the network."""
@@ -287,12 +467,14 @@ class TextCleaner:
                 + ". Если слово из словаря записано искажённо (например, кириллицей по звучанию), "
                 "напиши его как в словаре. Остальные незнакомые слова не трогай."
             )
-        base = float(self.config.get("cleanup_gemini_timeout", 4.0))
-        deadline = min(10.0, base + len(text.split()) / 150.0)
+        client = self._gemini_client()
         t0 = time.monotonic()
+        remaining = deadline - t0
+        if remaining <= 0:
+            raise GeminiError("deadline preparing cleanup")
         try:
-            out, model = self._gemini_client().generate(
-                system, f"<TRANSCRIPT>{text}</TRANSCRIPT>", self.gemini_models(text, mode), deadline
+            out, model = client.generate(
+                system, f"<TRANSCRIPT>{text}</TRANSCRIPT>", self.gemini_models(text, mode), remaining
             )
         except GeminiError as exc:
             raise RuntimeError(f"gemini: {exc} ({time.monotonic() - t0:.1f}s)") from exc
@@ -316,9 +498,9 @@ class TextCleaner:
         return proc.stdout.decode("utf-8", errors="replace")
 
     @staticmethod
-    def _sane(raw: str, cleaned: str) -> bool:
+    def _sane(raw: str, cleaned: str, terms: list[str] | None = None) -> bool:
         """Чистка убирает паразитов, но не должна ни съесть смысл, ни дописать."""
         if not cleaned:
             return False
         ratio = len(cleaned) / max(len(raw), 1)
-        return 0.55 <= ratio <= 1.25 and _preserves_ending(raw, cleaned)
+        return 0.55 <= ratio <= 1.25 and _preserves_ending(raw, cleaned, terms or [])

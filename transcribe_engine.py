@@ -83,40 +83,51 @@ class TranscribeCppEngine:
     def transcribe(self, audio_path: Path) -> str:
         return self.transcribe_detailed(audio_path).text
 
-    def _run(self, audio_path: Path) -> str:
+    def _run(self, audio_path: Path, *, deadline: float | None = None) -> str:
         threads = str(min(8, max(2, os.cpu_count() or 4)))
         with tempfile.TemporaryDirectory(prefix="transcribe-") as tmp:
             out = Path(tmp) / "out.txt"
             args = [str(self.cli), "-q", "-m", str(self.model), "--timestamps", "none",
                     "--threads", threads, "-o", str(out), str(audio_path)]
             with self._lock:
+                timeout = self.timeout if deadline is None else min(self.timeout, deadline - time.monotonic())
+                if timeout <= 0:
+                    raise subprocess.TimeoutExpired(args, 0)
                 proc = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                      timeout=self.timeout, check=False)
+                                      timeout=timeout, check=False)
             if proc.returncode != 0:
                 tail = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-1:] or [f"exit {proc.returncode}"]
                 raise RuntimeError(tail[0])
             return " ".join(out.read_text(encoding="utf-8").split()) if out.exists() else ""
 
-    def transcribe_detailed(self, audio_path: Path) -> WhisperResponse:
+    def transcribe_detailed(self, audio_path: Path, *, deadline: float | None = None) -> WhisperResponse:
         audio_path = Path(audio_path)
         duration = _wav_duration(audio_path)
         peak = _wav_peak(audio_path)
         try:
             t0 = time.monotonic()
-            text = self._run(audio_path)
+            text = self._run(audio_path) if deadline is None else self._run(audio_path, deadline=deadline)
             elapsed = time.monotonic() - t0
         except Exception as exc:
             if self.fallback is None:
                 raise
             self._log(f"transcribe.cpp: {exc}; falling back to whisper")
-            return replace(self.fallback.transcribe_detailed(audio_path), retried=True, audio_peak=peak)
+            return replace(self._retry(audio_path, deadline), retried=True, audio_peak=peak)
         # Audible speech but nothing recognised: let whisper have a go, as the confidence retry did.
         if (self.fallback is not None and not text and duration
                 and duration >= self.fallback_min_seconds and (peak or 0) >= 0.02):
             self._log("transcribe.cpp: empty result on audible audio; retrying via whisper")
-            return replace(self.fallback.transcribe_detailed(audio_path), retried=True, audio_peak=peak)
+            return replace(self._retry(audio_path, deadline), retried=True, audio_peak=peak)
         self._log(f"transcribe.cpp {self.model_id}: {duration or 0:.1f}s audio in {elapsed:.2f}s")
         return WhisperResponse(text=text, backend=self.model_id, duration=duration, audio_peak=peak)
+
+    def _retry(self, audio_path: Path, deadline: float | None) -> WhisperResponse:
+        if deadline is None:
+            return self.fallback.transcribe_detailed(audio_path)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired("recognition", 0)
+        return self.fallback.transcribe_detailed(audio_path, timeout=remaining)
 
     def transcribe_live_chunk(self, chunk_path: Path) -> str:
         return self.transcribe_detailed(chunk_path).text

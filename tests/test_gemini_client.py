@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import time
 import unittest
 
@@ -63,11 +64,20 @@ class GeminiClientTests(unittest.TestCase):
         with self.assertRaises(GeminiError):
             c.generate("s", "t", ["m"], deadline_seconds=0.5)
 
-    def test_deadline_includes_wait_for_busy_client(self) -> None:
+    def test_deadline_includes_wait_for_busy_http_pool(self) -> None:
         c = ScriptedClient({"k1": (0, 200, ok("unused"))})
-        with c._lock, self.assertRaisesRegex(GeminiError, "deadline waiting for Gemini client"):
-            c.generate("s", "t", ["m"], deadline_seconds=0.05)
+        with contextlib.ExitStack() as stack:
+            for _ in range(4):
+                stack.enter_context(c._slots)
+            with self.assertRaisesRegex(GeminiError, "deadline waiting for Gemini capacity"):
+                c.generate("s", "t", ["m"], deadline_seconds=0.35)
         self.assertEqual(c.calls, [])
+
+    def test_truncated_model_output_is_retried(self) -> None:
+        truncated = ok("prefix")
+        truncated["candidates"][0]["finishReason"] = "MAX_TOKENS"
+        c = ScriptedClient({"k1": (0, 200, truncated), "k2": (0, 200, ok("complete"))})
+        self.assertEqual(c.generate("s", "t", ["m"], 2)[0], "complete")
 
 
 if __name__ == "__main__":

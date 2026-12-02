@@ -5,10 +5,12 @@ import http.client
 import io
 import json
 import os
+import socket
 import stat
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 import wave
 from pathlib import Path
@@ -52,7 +54,7 @@ class FakeEngine:
         self.text = RAW
         self.peak = 0.25
 
-    def transcribe(self, audio: Path, lang: str | None) -> WhisperResponse:
+    def transcribe(self, audio: Path, lang: str | None, deadline: float) -> WhisperResponse:
         with wave.open(str(audio), "rb") as wav:
             self.calls.append((wav.getframerate(), wav.getnchannels(), wav.getsampwidth(), lang, audio))
         return WhisperResponse(self.text, self.model_id, audio_peak=self.peak)
@@ -65,7 +67,7 @@ class FakeCleaner(TextCleaner):
         self.calls = []
         self.failure = None
 
-    def _clean_gemini(self, text: str, context: str | None, mode: str) -> tuple[str, str]:
+    def _clean_gemini(self, text: str, context: str | None, mode: str, deadline: float) -> tuple[str, str]:
         self.calls.append((text, context, mode))
         if self.failure is not None:
             raise self.failure
@@ -74,8 +76,9 @@ class FakeCleaner(TextCleaner):
 
 class DictationHTTPTests(unittest.TestCase):
     def setUp(self) -> None:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
-        self.directory = Path(tmp)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
         vocabulary = Vocabulary(self.directory / "dictionary.txt", self.directory / "dictionaries")
         self.engine = FakeEngine()
         self.cleaner = FakeCleaner(vocabulary)
@@ -111,6 +114,59 @@ class DictationHTTPTests(unittest.TestCase):
             self.request("/v1/health", method="GET", auth=None),
             (200, {"ok": True, "engine": ENGINE, "version": 1}),
         )
+
+    def test_health_connection_reused_for_dictation(self) -> None:
+        connection = http.client.HTTPConnection(*self.server.server_address, timeout=2)
+        self.addCleanup(connection.close)
+        connection.request("GET", "/v1/health")
+        with connection.getresponse() as reply:
+            self.assertEqual(reply.version, 11)
+            self.assertEqual(reply.status, 200)
+            reply.read()
+        active_socket = connection.sock
+        connection.request("POST", "/v1/dictate?cleanup=0", wav_bytes(),
+                           {"Authorization": "Bearer " + TOKEN, "Content-Type": "audio/wav"})
+        with connection.getresponse() as reply:
+            self.assertEqual(reply.status, 200)
+            reply.read()
+        self.assertIsNotNone(active_socket)
+        self.assertIs(connection.sock, active_socket)
+
+    def test_slow_and_truncated_upload_close_with_http_400(self) -> None:
+        header = (
+            f"POST /v1/dictate HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\n"
+            "Content-Type: audio/wav\r\nContent-Length: 1024\r\nX-Dictation-Budget-MS: 150\r\n\r\n"
+        ).encode("ascii")
+        for truncated in (False, True):
+            with self.subTest(truncated=truncated), socket.create_connection(self.server.server_address, 2) as sock:
+                sock.sendall(header + b"part")
+                if truncated:
+                    sock.shutdown(socket.SHUT_WR)
+                with http.client.HTTPResponse(sock) as reply:
+                    reply.begin()
+                    self.assertEqual(reply.status, 400)
+                    self.assertEqual(reply.getheader("Connection"), "close")
+                    reason = "incomplete audio upload" if truncated else "audio upload timed out"
+                    self.assertEqual(json.load(reply), {"error": reason})
+        self.assertFalse(self.engine.calls)
+
+    def test_header_trickle_has_absolute_deadline(self) -> None:
+        with patch("dictation_server.HEADER_TIMEOUT", 0.25):
+            with socket.create_connection(self.server.server_address, 2) as sock:
+                sock.sendall(b"GET /v1/health HTTP/1.1\r\n")
+                for _ in range(3):
+                    sock.sendall(b"X-Pending: incomplete")
+                    time.sleep(0.07)
+                self.assertEqual(sock.recv(1024), b"")
+
+    def test_asr_queue_timeout_respects_request_budget(self) -> None:
+        with self.server.pipeline.asr_lock:
+            start = time.monotonic()
+            code, _ = self.request(headers={"X-Dictation-Budget-MS": "150"})
+            elapsed = time.monotonic() - start
+        self.assertEqual(code, 503)
+        self.assertLess(elapsed, 0.7)
+        self.assertFalse(self.engine.calls)
 
     def test_requires_correct_token(self) -> None:
         for auth in (None, "Bearer bad", "Bearer café"):
@@ -255,18 +311,21 @@ class DictationConfigTests(unittest.TestCase):
             with self.subTest(address=address), self.assertRaises(ValueError):
                 bind_addresses(address)
         with patch("dictation_server.subprocess.check_output", side_effect=FileNotFoundError):
-            self.assertEqual(bind_addresses(None), ["127.0.0.1"])
+            with self.assertRaisesRegex(ValueError, "Tailscale IPv4 unavailable"):
+                bind_addresses(None)
 
     def test_fallback_uses_requested_language_when_primary_unavailable(self) -> None:
-        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        directory = Path(tmp.name)
         with (patch("dictation_server.ROOT", directory), patch("dictation_server.find_cli", return_value=None),
               patch("dictation_server.find_model", return_value=None)):
             engine = LocalEngine({})
         with self.assertRaises(RequestError) as raised:
-            engine.transcribe(Path("test.wav"), "en")
+            engine.transcribe(Path("test.wav"), "en", time.monotonic() + 2)
         self.assertEqual(raised.exception.status, 503)
         engine.fallback = Mock()
         engine.fallback.transcribe_detailed.return_value = WhisperResponse("test", "cli")
         self.assertEqual(engine.model_id, FALLBACK_ENGINE)
-        self.assertEqual(engine.transcribe(Path("test.wav"), "en-US").text, "test")
+        self.assertEqual(engine.transcribe(Path("test.wav"), "en-US", time.monotonic() + 2).text, "test")
         self.assertEqual(engine.fallback.language, "en")
