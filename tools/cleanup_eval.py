@@ -53,6 +53,7 @@ VARIANTS = {
     "F2": ("v3", "gemini-3.6-flash"),
     "F3": ("v3", "gemini-3-flash-preview"),
     "G1": ("v3_1", "gemini-3.5-flash-lite"),
+    "H1": ("v3_2", "gemini-3.5-flash-lite"),
     "G2": ("v3_1", "gemini-3.6-flash"),
 }
 
