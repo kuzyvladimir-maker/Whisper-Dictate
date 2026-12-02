@@ -56,3 +56,6 @@ build-client/
 
 # transcribe.cpp source (cloned by install.sh / for builds)
 vendor/transcribe.cpp/
+
+# Вики-мозг проекта: отдельный приватный репозиторий, клонируется в brain/
+brain/
