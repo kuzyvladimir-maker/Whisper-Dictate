@@ -159,6 +159,12 @@ final class GeminiClient {
         var lastError: GeminiError = .rateLimited
         var accept: ((String) -> Bool)?
         var held: (text: String, model: String, keyIndex: Int)?
+        /// A 200 answer that is empty after cleanup ("(тишина)", "[no speech]"). It is neither a
+        /// winner nor a held fragment: other requests and the normal retries go on, and it is
+        /// returned only when nothing else answers (the app then treats it as "no text").
+        var empty: (text: String, model: String, keyIndex: Int)?
+        /// A retryable failure arrived while another request was still running.
+        var retryPending = false
         // Hedging: Gemini usually answers in ~1-1.5 s but has rare 4-8 s spikes. If the
         // first request is still silent after `hedgeAfter`, a second one goes out on the
         // cheap model with another key; the first good answer wins.
@@ -189,15 +195,32 @@ final class GeminiClient {
 
         /// A retryable failure: wait for a request still in flight, otherwise go on.
         func retryOrWait() {
-            if inFlight > 0 { return }
+            if inFlight > 0 { retryPending = true; return }
             next()
+        }
+
+        /// Empty answer: wait for what is in flight; continue a retry that was waiting on this
+        /// request; otherwise (genuine silence) return it without another paid request.
+        func noteEmpty(text: String, model: String, keyIndex: Int) {
+            if empty == nil { empty = (text, model, keyIndex) }
+            if inFlight > 0 { return }
+            if retryPending && held == nil { next(); return }
+            finishFallback()
+        }
+
+        /// Nothing usable is coming: a held fragment first, then an empty answer.
+        @discardableResult
+        func finishFallback() -> Bool {
+            if held != nil { finishHeld(); return true }
+            if let e = empty { finish(text: e.text, model: e.model, keyIndex: e.keyIndex); return true }
+            return false
         }
 
         /// A fatal failure: only final if nothing else is still in flight.
         func fail(_ error: GeminiError) {
             lastError = error
             if inFlight > 0 { return }
-            if held != nil { finishHeld(); return }
+            if finishFallback() { return }
             complete(.failure(error))
         }
 
@@ -251,9 +274,9 @@ final class GeminiClient {
                 hedgeScheduled = true
                 client.q.asyncAfter(deadline: .now() + deadline) { [self] in
                     guard !self.done else { return }
-                    if self.held != nil {
-                        Log.write("gemini: deadline, keeping the incomplete-looking answer")
-                        self.finishHeld()
+                    if self.held != nil || self.empty != nil {
+                        Log.write("gemini: deadline, keeping the \(self.held != nil ? "incomplete-looking" : "empty") answer")
+                        self.finishFallback()
                         return
                     }
                     Log.write("gemini: no answer within \(fmt(self.deadline))s (\(self.attempts) requests), giving up")
@@ -306,7 +329,9 @@ final class GeminiClient {
             guard !done else { return }
             // An answer is already here (only looks incomplete): no new paid request.
             if held != nil { finishHeld(); return }
+            retryPending = false
             if remaining < 1 {
+                if finishFallback() { return }
                 complete(.failure(lastError))
                 return
             }
@@ -324,6 +349,7 @@ final class GeminiClient {
                 c.q.asyncAfter(deadline: .now() + wait + 0.1) { self.next() }
                 return
             }
+            if finishFallback() { return }
             complete(.failure(lastError))
         }
 
@@ -452,6 +478,12 @@ final class GeminiClient {
             if text.isEmpty, let reason = blockReason ?? (finish == "STOP" || finish == nil ? nil : finish) {
                 job.lastError = .blocked(reason)
                 job.retryOrWait()
+                return
+            }
+            // The empty markers are the same in every mode, so the mode is not needed here.
+            if job.accept != nil && Prompts.clean(text, mode: .normal).isEmpty {
+                Log.write("gemini \(tag): empty answer, \(job.inFlight) request(s) still in flight")
+                job.noteEmpty(text: text, model: model, keyIndex: keyIndex)
                 return
             }
             if let accept = job.accept, !accept(text) {

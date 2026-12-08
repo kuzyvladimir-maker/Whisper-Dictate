@@ -39,6 +39,7 @@ final class GuardURLProtocol: URLProtocol {
 final class StubLocalWhisper: LocalWhisper {
     var reply: Result<String, LocalWhisperError>?
     var calls = 0
+    var onTranscribe: (() -> Void)?
     override var isAvailable: Bool { reply != nil }
     override func locate(modelID: String? = nil) -> LocalEngine? {
         reply == nil ? nil : LocalEngine(cli: "/nonexistent", model: "stub", name: "stub-local",
@@ -48,6 +49,7 @@ final class StubLocalWhisper: LocalWhisper {
     override func transcribe(samples: [Int16], language: String, hint: String, modelID: String? = nil,
                              completion: @escaping (Result<String, LocalWhisperError>) -> Void) {
         calls += 1
+        onTranscribe?()
         let r = reply ?? .failure(.notInstalled)
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { completion(r) }
     }
@@ -164,6 +166,30 @@ enum TranscriptGuardSelftest {
                                                   pulse: 0.25, pulseHz: 3))
         check(String(format: "click + 25 s of room noise: no speech to judge (%.1fs)", click.speechSeconds),
               click.speechSeconds < 1 && !TranscriptGuard.isSuspect("Ок.", activity: click))
+        // Review of 1d55f92: the background changes during the take. 7 s of a quiet room
+        // (-52 dBFS), a 5 s phrase (peak 0.12), then a cooler spins up for 48 s at -36 dBFS.
+        // The quietest part of the take must not be the reference for the loud part.
+        let before = speech([(5.0, 0)], lead: 7, peak: 0.12, noiseDB: -52)
+        let cooler = speech([], lead: 48, noiseDB: -36)
+        let shifting = SpeechActivity.measure(before + cooler)
+        check(String(format: "background rising after the speech (fan spins up) is not speech (%.1fs of 5)",
+                     shifting.speechSeconds),
+              shifting.speechSeconds > 2 && shifting.speechSeconds < 6.5
+              && !TranscriptGuard.isSuspect("Хорошо, тогда созвонимся завтра утром.", activity: shifting))
+        // The fan runs before and after 30 s of phrases (4 s + 1 s breaths) in a quiet room.
+        // Measured against the fan the speech may come out short (not judged), never longer.
+        let fanAround = speech([], lead: 20, noiseDB: -36)
+            + speech(Array(repeating: (4.0, 1.0), count: 6), lead: 1, peak: 0.12, noiseDB: -52)
+            + speech([], lead: 20, noiseDB: -36)
+        let around = SpeechActivity.measure(fanAround)
+        // A steady room with the same phrases: measured in full.
+        let steady = SpeechActivity.measure(speech(Array(repeating: (4.0, 1.0), count: 6), lead: 1, peak: 0.12,
+                                                   noiseDB: -52))
+        check(String(format: "fan before and after 24 s of phrases: never more than the speech (%.1fs; steady room %.1fs)",
+                     around.speechSeconds, steady.speechSeconds),
+              around.speechSeconds < 26.5 && !TranscriptGuard.isSuspect(text(300), activity: around)
+              && steady.speechSeconds > 21 && steady.speechSeconds < 26.5)
+
         // The protection itself stays: the incident cut is caught on the same mic in noise.
         var caught = true
         for (peak, noiseDB, pulse) in [(0.17, -40.0, 0.0), (0.17, -36.0, 0.0), (0.10, -40.0, 0.0), (0.17, -36.0, 0.5)] {
@@ -187,6 +213,16 @@ enum TranscriptGuardSelftest {
               !TranscriptGuard.isSuspect(numbers, activity: voiced(16))
               && !TranscriptGuard.isSuspect(code, activity: voiced(12), mode: .code)
               && !TranscriptGuard.isSuspect(corrected, activity: voiced(12)))
+        // Review of 1d55f92: hyphenated numbers and code over 20 s. "4-8-15-16-23-42" is read
+        // "четыре дефис восемь дефис пятнадцать ..." (~6 s); a dictated command spells every
+        // dash and dot ("минус минус", "точка").
+        let hyphens = Array(repeating: "4-8-15-16-23-42", count: 4).joined(separator: ", ")
+        let commands = ["git log --oneline -n 20 -- src/a-b.c;", "npm run build -- --watch;",
+                        "ls -la ./x-y/;", "rm -rf ./tmp-1/;"].joined(separator: "\n")
+        check("hyphenated numbers on 24 s (normal) and dashed commands on 24 s (code) are not suspect",
+              !TranscriptGuard.isSuspect(hyphens, activity: voiced(24))
+              && !TranscriptGuard.isSuspect(commands, activity: voiced(24), mode: .code)
+              && TranscriptGuard.units("что-то кто-нибудь") == TranscriptGuard.units("чтото ктонибудь"))
         let invoice = Array(repeating: numbers, count: 4).joined(separator: " ")
         let script = Array(repeating: code, count: 3).joined(separator: "\n")
         check("digits and symbols count as spoken words: 4 invoice lines on 60 s, 3 command lines on 36 s (code)",
@@ -211,13 +247,21 @@ enum TranscriptGuardSelftest {
               && TranscriptGuard.resolve(gemini: "Давай перенесём встречу на четверг, 15:00.",
                                          local: localCorrection) == .gemini
               && TranscriptGuard.resolve(gemini: cut, local: full) == .local
+              // Review of 1d55f92: an ending with a date and a time, words in raw ASR.
+              && TranscriptGuard.resolve(gemini: "Напомни Ивану отправить договор поставки 25.12.2026 в 15:30.",
+                                         local: "напомни ивану отправить договор поставки двадцать пятого декабря "
+                                             + "две тысячи двадцать шестого года в пятнадцать тридцать") == .gemini
+              && TranscriptGuard.resolve(gemini: "Напомни Ивану отправить",
+                                         local: "напомни ивану отправить договор поставки двадцать пятого декабря "
+                                             + "две тысячи двадцать шестого года в пятнадцать тридцать") == .local
               && TranscriptGuard.resolve(gemini: script, local: "гит дифф минус минус стат стрелка точка слэш чек",
                                          mode: .code) == .gemini)
 
         // --- The app's real pipeline with scripted Google answers ---------------------------
         func scenario(_ replies: [String: GuardURLProtocol.Reply], local: Result<String, LocalWhisperError>?,
                       samples: [Int16], localFallback: Bool = true, mode: DictationMode = .normal,
-                      server: DictationServer? = nil, grace: Double = 8) -> (AppDelegate.GuardOutcome, Int, Int, Double) {
+                      server: DictationServer? = nil, grace: Double = 8, appendSpace: Bool = false,
+                      onLocal: (() -> Void)? = nil) -> (AppDelegate.GuardOutcome, Int, Int, Double) {
             GuardURLProtocol.lock.lock()
             GuardURLProtocol.script = replies
             GuardURLProtocol.started = []
@@ -229,9 +273,11 @@ enum TranscriptGuardSelftest {
             client.holdGraceSeconds = grace
             let stub = StubLocalWhisper()
             stub.reply = local
+            stub.onTranscribe = onLocal
             let t0 = Date()
             let outcome = AppDelegate.testGeminiGuard(gemini: client, local: stub, samples: samples,
-                                                      localFallback: localFallback, mode: mode, server: server)
+                                                      localFallback: localFallback, mode: mode, server: server,
+                                                      appendSpace: appendSpace)
             let elapsed = Date().timeIntervalSince(t0)
             GuardURLProtocol.lock.lock(); let sent = GuardURLProtocol.started.count; GuardURLProtocol.lock.unlock()
             return (outcome, sent, stub.calls, elapsed)
@@ -279,6 +325,37 @@ enum TranscriptGuardSelftest {
             check("fast empty \"(тишина)\" on one key does not cancel the real answer on the other",
                   o.delivered == full && sent == 2)
         }
+
+        // Review of 1d55f92: an empty answer is not held. With a 429 on the other key the normal
+        // retry goes on to the next key (either order); two empty answers are silence: no third
+        // paid request, nothing pasted; an empty answer never replaces a held fragment.
+        for (emptyDelay, limitDelay) in [(0.05, 0.15), (0.15, 0.05)] {
+            (o, sent, localCalls, elapsed) = scenario(["guard-A": R(delay: emptyDelay, status: 200, text: "(тишина)"),
+                                                       "guard-B": R(delay: limitDelay, status: 429, text: ""),
+                                                       "guard-C": R(delay: 0.05, status: 200, text: full)],
+                                                      local: nil, samples: incident)
+            check("empty answer + 429 on the other key: the retry continues on the next key (\(sent) sent)",
+                  o.delivered == full && sent == 3)
+        }
+        (o, sent, localCalls, elapsed) = scenario(["guard-A": R(delay: 0.05, status: 200, text: "[no speech]"),
+                                                   "guard-B": R(delay: 0.1, status: 200, text: "(тишина)"),
+                                                   "guard-C": R(delay: 0.05, status: 200, text: full)],
+                                                  local: nil, samples: incident)
+        check("two empty answers: no extra paid request, nothing pasted (\(sent) sent)",
+              o.delivered == nil && sent == 2)
+        (o, sent, localCalls, elapsed) = scenario(["guard-A": R(delay: 0.05, status: 200, text: cut),
+                                                   "guard-B": R(delay: 0.1, status: 200, text: "(тишина)")],
+                                                  local: nil, samples: incident)
+        check("empty answer after a held fragment: the fragment stays (not pasted, kept for retry)",
+              o.failedKept && o.lastText == cut && sent == 2)
+        // Local fallback pastes in the mode the recording started in, even if the mode is
+        // switched while it runs (code mode: no trailing space).
+        (o, sent, localCalls, elapsed) = scenario(["guard-A": R(delay: 0.05, status: 200, text: "(тишина)"),
+                                                   "guard-B": R(delay: 0.1, status: 200, text: "(тишина)")],
+                                                  local: .success("ls -la"), samples: shortAndSilence, mode: .code,
+                                                  appendSpace: true, onLocal: { Settings.shared.mode = .normal })
+        check("local fallback keeps the start mode when the mode changes meanwhile",
+              o.delivered == "ls -la" && localCalls == 1)
 
         (o, sent, localCalls, elapsed) = scenario(["guard-A": R(delay: 0.05, status: 200, text: "Да, договорились."),
                                                    "guard-B": R(delay: 0.3, status: 200, text: "Да, договорились.")],

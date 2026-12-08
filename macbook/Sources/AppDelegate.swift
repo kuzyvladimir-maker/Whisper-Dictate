@@ -366,7 +366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let mode = settings.mode
 
         if settings.localOnly {
-            runLocal(samples, released: released, seconds: seconds, token: token, reason: nil)
+            runLocal(samples, released: released, seconds: seconds, token: token, mode: mode, reason: nil)
             return
         }
         if useServer && serverHealthTask != nil {
@@ -374,7 +374,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             afterServerHealth = { [weak self] in
                 guard let self = self, token == self.session, self.state == .processing else { return }
                 if self.settings.localOnly {
-                    self.runLocal(samples, released: released, seconds: seconds, token: token, reason: nil)
+                    self.runLocal(samples, released: released, seconds: seconds, token: token, mode: mode, reason: nil)
                 } else {
                     self.processRemote(samples, peak: peak, released: released, seconds: seconds, token: token, mode: mode)
                 }
@@ -423,7 +423,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                            upload: (data: Data, mime: String)? = nil) {
         if gemini.keyCount == 0 {
             if settings.localFallback && local.isAvailable {
-                runLocal(samples, released: released, seconds: seconds, token: token, reason: "нет ключа Gemini")
+                runLocal(samples, released: released, seconds: seconds, token: token, mode: mode, reason: "нет ключа Gemini")
             } else {
                 fail(samples, GeminiError.noKeys.localizedDescription)
             }
@@ -446,7 +446,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     if text.isEmpty {
                         let reason = "Gemini вернул пустой текст"
                         if self.settings.localFallback && self.local.isAvailable {
-                            self.runLocal(samples, released: released, seconds: seconds, token: token, reason: reason)
+                            self.runLocal(samples, released: released, seconds: seconds, token: token, mode: mode, reason: reason)
                         } else {
                             self.fail(samples, reason)
                         }
@@ -464,7 +464,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 case .failure(let e):
                     Log.write("gemini failed: \(e.localizedDescription)")
                     if e.allowsLocalFallback && self.settings.localFallback && self.local.isAvailable {
-                        self.runLocal(samples, released: released, seconds: seconds, token: token,
+                        self.runLocal(samples, released: released, seconds: seconds, token: token, mode: mode,
                                       reason: e.localizedDescription)
                     } else {
                         self.fail(samples, e.localizedDescription)
@@ -519,7 +519,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                              text.count, activity.speechSeconds))
     }
 
-    private func runLocal(_ samples: [Int16], released: Date, seconds: Double, token: Int, reason: String?) {
+    /// `mode` is the one fixed when the recording started; switching the mode while the
+    /// fallback runs must not change how this dictation is pasted.
+    private func runLocal(_ samples: [Int16], released: Date, seconds: Double, token: Int, mode: DictationMode,
+                          reason: String?) {
         if let reason = reason { Log.write("local fallback: \(reason)") }
         local.transcribe(samples: samples, language: settings.language,
                          hint: Prompts.whisperHint(dictionary: dictionary.entries(for: context))) { result in
@@ -533,7 +536,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                     let name = self.local.locate()?.name ?? "локально"
                     let engine = reason == nil ? name : "\(name) (фолбэк)"
-                    self.deliver(text, mode: self.settings.mode, released: released, seconds: seconds, engine: engine)
+                    self.deliver(text, mode: mode, released: released, seconds: seconds, engine: engine)
                     if let reason = reason { self.note("Gemini недоступен (\(reason)) — текст без причёсывания") }
                 case .failure(let e):
                     self.fail(samples, e.localizedDescription)
@@ -1127,7 +1130,7 @@ extension AppDelegate {
     /// fails, and the same audio goes to the Gemini fallback.
     static func testGeminiGuard(gemini: GeminiClient, local: LocalWhisper, samples: [Int16],
                                 localFallback: Bool, mode: DictationMode = .normal,
-                                server: DictationServer? = nil) -> GuardOutcome {
+                                server: DictationServer? = nil, appendSpace: Bool = false) -> GuardOutcome {
         let app = AppDelegate(gemini: gemini, local: local)
         let settings = app.settings
         let saved = (settings.localOnly, settings.serverEnabled, settings.audioFormat, settings.mode,
@@ -1142,7 +1145,7 @@ extension AppDelegate {
         settings.mode = mode
         settings.localFallback = localFallback
         settings.paste = false
-        settings.appendSpace = false
+        settings.appendSpace = appendSpace
         app.context = "test.guard"
         app.server = server
         var outcome = GuardOutcome()

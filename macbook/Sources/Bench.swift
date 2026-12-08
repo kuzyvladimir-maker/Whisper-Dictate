@@ -8,9 +8,13 @@ import Cocoa
 //   --download-model ID                                               download + SHA-256 check
 //   --list-models                                                     models available to the key
 //   --selftest                                                        offline checks
-//   --speech-check [--mode M] [--chars N[,M]] file...   seconds of speech (pauses excluded), the
-//                                        background level and the fallback guard's verdict for
-//                                        answers of N characters; offline, prints numbers only
+//   --speech-check [--mode M] [--chars N[,M]] [--text F[,G]] [--local-text L] file...
+//                                        seconds of speech (pauses excluded), the background level
+//                                        and the fallback guard's verdict for answers of N characters
+//                                        or for the actual answer texts in files F, G (same clean,
+//                                        units and guard as the app; with L, a local transcript,
+//                                        also the ending cross-check). Offline, prints numbers only,
+//                                        never the texts
 // The bench runs the same GeminiClient the app uses. Without --cold it warms the connection
 // first, exactly like the app does when recording starts.
 
@@ -36,6 +40,12 @@ enum CLI {
             case "--chars":
                 i += 1
                 if i < args.count { opts.chars = args[i].split(separator: ",").compactMap { Int($0) } }
+            case "--text":
+                i += 1
+                if i < args.count { opts.texts = args[i].split(separator: ",").map(String.init) }
+            case "--local-text":
+                i += 1
+                if i < args.count { opts.localText = args[i] }
             case "--server-http-host":
                 guard args.count <= 2 else { return 2 }
                 let value = args.count == 2 ? args[1] : Settings.shared.serverURL
@@ -97,7 +107,8 @@ enum CLI {
         case "--local-models": return listLocalModels()
         case "--download-model": return downloadModel(localModel ?? "")
         case "--server-check": return serverCheck()
-        case "--speech-check": return speechCheck(files, chars: opts.chars, mode: mode)
+        case "--speech-check": return speechCheck(files, chars: opts.chars, texts: opts.texts,
+                                                  localText: opts.localText, mode: mode)
         case "--bench" where useServer && useLocal:
             print("Выберите один режим замера: --server или --local")
             return 2
@@ -187,7 +198,8 @@ enum CLI {
                 let delivered = try dictation.response.deliveryText(mode: mode, peak: peak, seconds: seconds)
                 dictionary.refresh()
                 let text = opts.dictionary ? dictionary.apply(delivered, bundleID: nil) : delivered
-                printBenchResult(file: file, start: start, engine: dictation.response.engineLabel, text: text, quiet: opts.quiet)
+                if !printBenchResult(file: file, start: start, engine: dictation.response.engineLabel, text: text,
+                                     quiet: opts.quiet) { failed = true }
             } catch {
                 if case .failure = health {
                     print(String(format: "server failed: health — %@ (%.2fs), запасной путь", error.localizedDescription,
@@ -207,9 +219,31 @@ enum CLI {
                                      accept: { TranscriptGuard.accepts($0, activity: activity, mode: mode) },
                                      completion: done)
                 }
+                // Same as the app: no Gemini text (an error or an empty answer) → local engine.
+                func localFallback() {
+                    let result = waitForCallback { done in
+                        local.transcribe(samples: samples, language: settings.language,
+                                         hint: Prompts.whisperHint(dictionary: entries), completion: done)
+                    }
+                    switch result {
+                    case .success(let text):
+                        if !printBenchResult(file: file, start: start, engine: local.locate()?.name ?? "локально",
+                                             text: UserDictionary.apply(text, entries: entries), quiet: opts.quiet) {
+                            failed = true
+                        }
+                    case .failure:
+                        print("\(file.lastPathComponent): ошибка локального движка")
+                        failed = true
+                    }
+                }
                 switch geminiResult {
                 case .success(let result):
                     let cleaned = Prompts.clean(result.text, mode: mode)
+                    if cleaned.isEmpty {
+                        print("\(file.lastPathComponent): Gemini вернул пустой текст")
+                        if settings.localFallback && local.isAvailable { localFallback() } else { failed = true }
+                        break
+                    }
                     if TranscriptGuard.isSuspect(cleaned, activity: activity, mode: mode) {
                         guard let v = verifySuspect(cleaned, model: result.model, activity: activity, mode: mode,
                                                     samples: samples, local: local,
@@ -218,25 +252,18 @@ enum CLI {
                             failed = true
                             break
                         }
-                        printBenchResult(file: file, start: start, engine: v.engine,
-                                         text: UserDictionary.apply(v.text, entries: entries), quiet: opts.quiet)
+                        if !printBenchResult(file: file, start: start, engine: v.engine,
+                                             text: UserDictionary.apply(v.text, entries: entries), quiet: opts.quiet) {
+                            failed = true
+                        }
                         break
                     }
                     let text = UserDictionary.apply(cleaned, entries: entries)
-                    printBenchResult(file: file, start: start, engine: result.model, text: text, quiet: opts.quiet)
-                case .failure(let error) where error.allowsLocalFallback && settings.localFallback && local.isAvailable:
-                    let result = waitForCallback { done in
-                        local.transcribe(samples: samples, language: settings.language,
-                                         hint: Prompts.whisperHint(dictionary: entries), completion: done)
-                    }
-                    switch result {
-                    case .success(let text):
-                        printBenchResult(file: file, start: start, engine: local.locate()?.name ?? "локально",
-                                         text: UserDictionary.apply(text, entries: entries), quiet: opts.quiet)
-                    case .failure:
-                        print("\(file.lastPathComponent): ошибка локального движка")
+                    if !printBenchResult(file: file, start: start, engine: result.model, text: text, quiet: opts.quiet) {
                         failed = true
                     }
+                case .failure(let error) where error.allowsLocalFallback && settings.localFallback && local.isAvailable:
+                    localFallback()
                 case .failure(let error):
                     let reason: String
                     if case .noKeys = error { reason = "нет ключа Gemini" } else { reason = "ошибка Gemini" }
@@ -270,9 +297,14 @@ enum CLI {
             ? (lt, "\(name) (Gemini неполный)") : (cleaned, "\(model), сверено: \(name)")
     }
 
-    private static func printBenchResult(file: URL, start: Date, engine: String, text: String, quiet: Bool) {
-        print(String(format: "%@ → %.2fs · %@", file.lastPathComponent, Date().timeIntervalSince(start), engine))
-        if !quiet && !text.isEmpty { print(text) }
+    /// False for an empty text: like the app ("речь не распознана"), that is not a result.
+    @discardableResult
+    private static func printBenchResult(file: URL, start: Date, engine: String, text: String, quiet: Bool) -> Bool {
+        let empty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        print(String(format: "%@ → %.2fs · %@%@", file.lastPathComponent, Date().timeIntervalSince(start), engine,
+                     empty ? " · пустой текст, результат не выдан" : ""))
+        if !quiet && !empty { print(text) }
+        return !empty
     }
 
     private static func listModels() -> Int32 {
@@ -294,12 +326,31 @@ enum CLI {
         var pause = 1.0
         var quiet = false
         var chars: [Int] = []
+        var texts: [String] = []
+        var localText: String?
     }
 
-    private static func speechCheck(_ files: [String], chars: [Int], mode: DictationMode) -> Int32 {
+    private static func speechCheck(_ files: [String], chars: [Int], texts: [String], localText: String?,
+                                    mode: DictationMode) -> Int32 {
         guard !files.isEmpty else {
-            print("usage: WhisperDictateLite --speech-check [--mode normal|code] [--chars N[,M...]] file...")
+            print("usage: WhisperDictateLite --speech-check [--mode normal|code] [--chars N[,M...]] "
+                  + "[--text answer.txt[,other.txt]] [--local-text local.txt] file...")
             return 2
+        }
+        // Answer texts are private dictations: only their lengths and the verdicts are printed.
+        var answers: [(name: String, raw: String)] = []
+        for path in texts {
+            guard let raw = try? String(contentsOfFile: path, encoding: .utf8) else {
+                print("\((path as NSString).lastPathComponent): не читается"); return 2
+            }
+            answers.append(((path as NSString).lastPathComponent, raw))
+        }
+        var local: String?
+        if let path = localText {
+            guard let raw = try? String(contentsOfFile: path, encoding: .utf8) else {
+                print("\((path as NSString).lastPathComponent): не читается"); return 2
+            }
+            local = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         func db(_ v: Float) -> String { v > 0 ? String(format: "%.0f dBFS", 20 * log10(Double(v))) : "-inf" }
         var failed = false
@@ -311,8 +362,9 @@ enum CLI {
             let state = !a.reliable ? "off (speech not clearly above background)"
                 : a.speechSeconds < TranscriptGuard.minimumSpeechSeconds ? "off (short speech)"
                 : "min \(TranscriptGuard.expectedUnits(a, mode: mode)) units"
-            var line = String(format: "%@: %.2fs, peak %.2f, background %@, voice %@, speech %.1fs in %d segments, guard %@",
-                              (path as NSString).lastPathComponent, a.seconds, Audio.peak(samples), db(a.floorRMS),
+            var line = String(format: "%@: %.2fs, peak %.2f, %@ background %@, voice %@, speech %.1fs in %d segments, guard %@",
+                              (path as NSString).lastPathComponent, a.seconds, Audio.peak(samples),
+                              a.voiceBand ? "voice band" : "full band", db(a.floorRMS),
                               db(a.loudRMS), a.speechSeconds, a.segments, state)
             for n in chars {
                 // Units ≈ 0.83 × characters for Russian prose with spaces and punctuation, no digits.
@@ -321,6 +373,27 @@ enum CLI {
                 line += " · \(n) chars ≈ \(units) units → \(suspect ? "SUSPECT" : "ok")"
             }
             print(line)
+            for answer in answers {
+                // The app's path: clean, then the race filter and the suspect check, then (if a
+                // local transcript is given) the ending cross-check that decides a suspect answer.
+                let text = Prompts.clean(answer.raw, mode: mode)
+                var verdict: String
+                if text.isEmpty {
+                    verdict = "empty after cleanup → not accepted, no text"
+                } else if TranscriptGuard.accepts(answer.raw, activity: a, mode: mode) {
+                    verdict = "ok"
+                } else {
+                    verdict = "SUSPECT"
+                    if let l = local, !l.isEmpty {
+                        let choice = TranscriptGuard.resolve(gemini: text, local: l, mode: mode)
+                        verdict += String(format: ", local %d units → %@", TranscriptGuard.units(l, mode: mode),
+                                          choice == .gemini ? "Gemini confirmed" : "local replaces Gemini")
+                    } else {
+                        verdict += ", no local transcript → not pasted"
+                    }
+                }
+                print("   \(answer.name): \(text.count) chars, \(TranscriptGuard.units(text, mode: mode)) units → \(verdict)")
+            }
         }
         return failed ? 1 : 0
     }
@@ -384,7 +457,12 @@ enum CLI {
             done.wait()
             Thread.sleep(forTimeInterval: 0.2)   // let the timing delegate report
             print(line)
-            if !model.isEmpty && TranscriptGuard.isSuspect(text, activity: activity, mode: mode) {
+            if !model.isEmpty && text.isEmpty {
+                // An empty answer ("(тишина)") is not a successful result, same as in the app.
+                print("   пустой текст, результат не выдан")
+                totals.removeLast()
+                failures += 1
+            } else if !model.isEmpty && TranscriptGuard.isSuspect(text, activity: activity, mode: mode) {
                 // Same rule as the app and --bench --server: a fragment is not a result.
                 if let v = verifySuspect(text, model: model, activity: activity, mode: mode, samples: samples,
                                          local: local, hint: Prompts.whisperHint(dictionary: dict), file: url.lastPathComponent) {
