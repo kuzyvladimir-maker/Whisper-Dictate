@@ -437,7 +437,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let activity = SpeechActivity.measure(samples)
         gemini.transcribe(audio: upload.data, mimeType: upload.mime, audioSeconds: seconds, system: system,
                           user: Prompts.user, models: settings.models(mode: mode, seconds: seconds),
-                          accept: { !TranscriptGuard.isSuspect(Prompts.clean($0, mode: mode), activity: activity) }) { result in
+                          accept: { TranscriptGuard.accepts($0, activity: activity, mode: mode) }) { result in
             DispatchQueue.main.async {
                 guard token == self.session, self.state == .processing else { return }
                 switch result {
@@ -453,8 +453,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         return
                     }
                     let engine = r.attempts > 1 ? "\(r.model), попыток \(r.attempts)" : r.model
-                    if TranscriptGuard.isSuspect(text, activity: activity) {
-                        Log.write("gemini answer incomplete? \(TranscriptGuard.describe(text, activity)) engine=\(engine)")
+                    if TranscriptGuard.isSuspect(text, activity: activity, mode: mode) {
+                        Log.write("gemini answer incomplete? \(TranscriptGuard.describe(text, activity, mode: mode)) engine=\(engine)")
                         self.verifyLocally(samples, gemini: text, engine: engine, activity: activity, mode: mode,
                                            released: released, seconds: seconds, token: token)
                         return
@@ -480,7 +480,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func verifyLocally(_ samples: [Int16], gemini text: String, engine: String, activity: SpeechActivity,
                                mode: DictationMode, released: Date, seconds: Double, token: Int) {
         guard settings.localFallback && local.isAvailable else {
-            failIncomplete(samples, gemini: text, activity: activity, why: "локальная проверка недоступна")
+            failIncomplete(samples, gemini: text, activity: activity, mode: mode, why: "локальная проверка недоступна")
             return
         }
         local.transcribe(samples: samples, language: settings.language,
@@ -489,18 +489,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard token == self.session, self.state == .processing else { return }
                 guard case .success(let localText) = result,
                       !localText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    self.failIncomplete(samples, gemini: text, activity: activity, why: "локальный движок не распознал")
+                    self.failIncomplete(samples, gemini: text, activity: activity, mode: mode,
+                                        why: "локальный движок не распознал")
                     return
                 }
                 let name = self.local.locate()?.name ?? "локально"
-                switch TranscriptGuard.resolve(gemini: text, local: localText) {
+                switch TranscriptGuard.resolve(gemini: text, local: localText, mode: mode) {
                 case .gemini:
-                    Log.write("gemini answer confirmed locally: local letters=\(TranscriptGuard.letters(localText))")
+                    Log.write("gemini answer confirmed locally: local units=\(TranscriptGuard.units(localText))")
                     self.deliver(text, mode: mode, released: released, seconds: seconds,
                                  engine: "\(engine), сверено: \(name)")
                 case .local:
-                    Log.write("gemini answer incomplete, local letters=\(TranscriptGuard.letters(localText)): using local")
-                    self.deliver(localText, mode: self.settings.mode, released: released, seconds: seconds,
+                    Log.write("gemini answer incomplete, local units=\(TranscriptGuard.units(localText)): using local")
+                    self.deliver(localText, mode: mode, released: released, seconds: seconds,
                                  engine: "\(name) (Gemini неполный)")
                     self.note("Gemini вернул неполный текст — вставлен локальный, без причёсывания")
                 }
@@ -509,10 +510,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// Explicit status instead of a silent fragment. The fragment is only reachable from the menu.
-    private func failIncomplete(_ samples: [Int16], gemini text: String, activity: SpeechActivity, why: String) {
-        Log.write("gemini answer not pasted: \(TranscriptGuard.describe(text, activity)) (\(why))")
-        lastText = text
-        fail(samples, String(format: "Gemini вернул неполный текст (%d зн. на %.0f с речи), не вставлен; обрывок — «Скопировать последний текст»",
+    private func failIncomplete(_ samples: [Int16], gemini text: String, activity: SpeechActivity, mode: DictationMode,
+                                why: String) {
+        Log.write("gemini answer not pasted: \(TranscriptGuard.describe(text, activity, mode: mode)) (\(why))")
+        // Same dictionary as a pasted text, so the copied fragment is ready to use as is.
+        lastText = dictionary.apply(text, bundleID: context)
+        fail(samples, String(format: "Gemini: неполный текст (%d зн. на %.0f с речи) не вставлен; он в «Скопировать последний текст»",
                              text.count, activity.speechSeconds))
     }
 
@@ -1114,12 +1117,17 @@ extension AppDelegate {
         var delivered: String?
         var failedKept = false      // recording kept for "Повторить", nothing pasted
         var lastText: String?
+        var serverTried = false     // the iMac route was attempted first
+        var serverFailed = false    // and marked failed before the fallback
     }
 
     /// Runs the real Gemini fallback pipeline (process → runGemini → guard → local / fail) with
     /// injected transports. Nothing is pasted, copied, notified or sent to Google.
+    /// With `server` the pilot path is exercised: iMac enabled, its health check or /v1/dictate
+    /// fails, and the same audio goes to the Gemini fallback.
     static func testGeminiGuard(gemini: GeminiClient, local: LocalWhisper, samples: [Int16],
-                                localFallback: Bool) -> GuardOutcome {
+                                localFallback: Bool, mode: DictationMode = .normal,
+                                server: DictationServer? = nil) -> GuardOutcome {
         let app = AppDelegate(gemini: gemini, local: local)
         let settings = app.settings
         let saved = (settings.localOnly, settings.serverEnabled, settings.audioFormat, settings.mode,
@@ -1129,15 +1137,17 @@ extension AppDelegate {
              settings.localFallback, settings.paste, settings.appendSpace) = saved
         }
         settings.localOnly = false
-        settings.serverEnabled = false
+        settings.serverEnabled = server != nil
         settings.audioFormat = "wav"
-        settings.mode = .normal
+        settings.mode = mode
         settings.localFallback = localFallback
         settings.paste = false
         settings.appendSpace = false
         app.context = "test.guard"
+        app.server = server
         var outcome = GuardOutcome()
         app.testSink = { outcome.delivered = $0 }
+        if server != nil { app.probeServer() }
         app.process(samples: samples, peak: Audio.peak(samples), released: Date())
         let until = Date().addingTimeInterval(20)
         while app.state == .processing && Date() < until {
@@ -1145,6 +1155,8 @@ extension AppDelegate {
         }
         outcome.failedKept = app.state == .idle && app.failedAudio == samples && outcome.delivered == nil
         outcome.lastText = app.lastText
+        outcome.serverTried = app.serverHealth != nil
+        if case .failure? = app.serverHealth { outcome.serverFailed = true }
         return outcome
     }
 }

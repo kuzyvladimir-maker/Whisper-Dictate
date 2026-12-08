@@ -72,6 +72,10 @@ final class GeminiClient {
     let timing = RequestTiming()
     /// A/B knobs for --bench (the app keeps the defaults).
     var hedgeEnabled = true
+    /// Once an incomplete-looking answer is held, the requests still in flight get this long
+    /// to do better (Gemini is ~1.5 s or ~7 s); a hung one must not stretch the wait to the
+    /// 30 s deadline before the local check or the error.
+    var holdGraceSeconds = 8.0
     var thinkingOverride: String?   // "none" | "minimal" | "low" | "budget0"
     private let q = DispatchQueue(label: "gemini")
     private var keys: [String] = []
@@ -199,10 +203,20 @@ final class GeminiClient {
 
         /// Answer that failed `accept`: wait for requests already in flight, keep the longest.
         func hold(text: String, model: String, keyIndex: Int) {
-            if held == nil || TranscriptGuard.letters(text) > TranscriptGuard.letters(held!.text) {
+            let first = held == nil
+            if held == nil || TranscriptGuard.units(text) > TranscriptGuard.units(held!.text) {
                 held = (text, model, keyIndex)
             }
-            if inFlight > 0 { return }
+            if inFlight > 0 {
+                if first {
+                    client.q.asyncAfter(deadline: .now() + client.holdGraceSeconds) { [self] in
+                        guard !self.done, self.held != nil else { return }
+                        Log.write("gemini: other request(s) silent \(fmt(self.client.holdGraceSeconds))s after the held answer")
+                        self.finishHeld()
+                    }
+                }
+                return
+            }
             finishHeld()
         }
 
