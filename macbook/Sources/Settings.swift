@@ -519,12 +519,14 @@ final class UserDictionary {
 
 enum Log {
     private static let queue = DispatchQueue(label: "log")
+    /// Selftest points this at a temp file so checks never write into the installed app's log.
+    static var overrideURL: URL?
 
     /// Timings and errors only. Dictated text and audio are never logged.
     static func write(_ message: String) {
         let line = "\(stamp()) \(message)\n"
         queue.async {
-            let url = Paths.logFile
+            let url = overrideURL ?? Paths.logFile
             let fm = FileManager.default
             try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             if let attrs = try? fm.attributesOfItem(atPath: url.path),

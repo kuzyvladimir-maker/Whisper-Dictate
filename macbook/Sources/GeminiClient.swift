@@ -11,6 +11,8 @@ struct GeminiResult {
     let keyIndex: Int
     let attempts: Int
     let seconds: Double
+    /// The answer failed the caller's completeness check and no in-flight request did better.
+    var suspect = false
 }
 
 enum GeminiError: Error, LocalizedError {
@@ -117,7 +119,11 @@ final class GeminiClient {
         session.dataTask(with: req).resume()
     }
 
+    /// `accept` checks a 200 answer for completeness. A rejected answer is held while requests
+    /// that were already sent are still running (the best one wins); once it exists no new
+    /// request is launched, so a fragment never costs another paid call.
     func transcribe(audio: Data, mimeType: String, audioSeconds: Double, system: String, user: String, models: [String],
+                    accept: ((String) -> Bool)? = nil,
                     completion: @escaping (Result<GeminiResult, GeminiError>) -> Void) {
         q.async {
             if self.keys.isEmpty {
@@ -126,6 +132,7 @@ final class GeminiClient {
             }
             let job = Job(client: self, b64: audio.base64EncodedString(), mimeType: mimeType, audioSeconds: audioSeconds,
                           system: system, user: user, models: models, completion: completion)
+            job.accept = accept
             job.next()
         }
     }
@@ -146,6 +153,8 @@ final class GeminiClient {
         var attempts = 0
         var paused = false
         var lastError: GeminiError = .rateLimited
+        var accept: ((String) -> Bool)?
+        var held: (text: String, model: String, keyIndex: Int)?
         // Hedging: Gemini usually answers in ~1-1.5 s but has rare 4-8 s spikes. If the
         // first request is still silent after `hedgeAfter`, a second one goes out on the
         // cheap model with another key; the first good answer wins.
@@ -184,7 +193,22 @@ final class GeminiClient {
         func fail(_ error: GeminiError) {
             lastError = error
             if inFlight > 0 { return }
+            if held != nil { finishHeld(); return }
             complete(.failure(error))
+        }
+
+        /// Answer that failed `accept`: wait for requests already in flight, keep the longest.
+        func hold(text: String, model: String, keyIndex: Int) {
+            if held == nil || TranscriptGuard.letters(text) > TranscriptGuard.letters(held!.text) {
+                held = (text, model, keyIndex)
+            }
+            if inFlight > 0 { return }
+            finishHeld()
+        }
+
+        func finishHeld() {
+            guard let h = held else { return }
+            finish(text: h.text, model: h.model, keyIndex: h.keyIndex, suspect: true)
         }
 
         private func pick(from list: [String], avoidKey: Int?, avoidKeys: Set<Int> = []) -> (String, Int)? {
@@ -213,6 +237,11 @@ final class GeminiClient {
                 hedgeScheduled = true
                 client.q.asyncAfter(deadline: .now() + deadline) { [self] in
                     guard !self.done else { return }
+                    if self.held != nil {
+                        Log.write("gemini: deadline, keeping the incomplete-looking answer")
+                        self.finishHeld()
+                        return
+                    }
                     Log.write("gemini: no answer within \(fmt(self.deadline))s (\(self.attempts) requests), giving up")
                     self.complete(.failure(.network("Gemini не ответил за \(Int(self.deadline)) с")))
                 }
@@ -229,7 +258,7 @@ final class GeminiClient {
         /// Extra request on a model and key that are not already running. Cheap models first;
         /// the quality model (3.6-flash, 20/day) is never used for a duplicate.
         private func hedge() {
-            guard !done, inFlight > 0, inFlight < 3, remaining > 2 else { return }
+            guard !done, held == nil, inFlight > 0, inFlight < 3, remaining > 2 else { return }
             let busyModels = Set(running.map { $0.model })
             let busyKeys = Set(running.map { $0.idx })
             let quality = Settings.shared.model
@@ -261,6 +290,8 @@ final class GeminiClient {
 
         func next() {
             guard !done else { return }
+            // An answer is already here (only looks incomplete): no new paid request.
+            if held != nil { finishHeld(); return }
             if remaining < 1 {
                 complete(.failure(lastError))
                 return
@@ -282,10 +313,10 @@ final class GeminiClient {
             complete(.failure(lastError))
         }
 
-        func finish(text: String, model: String, keyIndex: Int) {
+        func finish(text: String, model: String, keyIndex: Int, suspect: Bool = false) {
             client.roundRobin = (keyIndex + 1) % max(client.keys.count, 1)
             complete(.success(GeminiResult(text: text, model: model, keyIndex: keyIndex, attempts: attempts,
-                                           seconds: Date().timeIntervalSince(started))))
+                                           seconds: Date().timeIntervalSince(started), suspect: suspect)))
         }
     }
 
@@ -407,6 +438,12 @@ final class GeminiClient {
             if text.isEmpty, let reason = blockReason ?? (finish == "STOP" || finish == nil ? nil : finish) {
                 job.lastError = .blocked(reason)
                 job.retryOrWait()
+                return
+            }
+            if let accept = job.accept, !accept(text) {
+                Log.write("gemini \(tag): answer looks incomplete (\(text.count) chars), "
+                          + "\(job.inFlight) request(s) still in flight, no new request")
+                job.hold(text: text, model: model, keyIndex: keyIndex)
                 return
             }
             job.finish(text: text, model: model, keyIndex: keyIndex)

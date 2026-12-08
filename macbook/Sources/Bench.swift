@@ -8,6 +8,8 @@ import Cocoa
 //   --download-model ID                                               download + SHA-256 check
 //   --list-models                                                     models available to the key
 //   --selftest                                                        offline checks
+//   --speech-check [--chars N] file...   seconds of speech (pauses excluded) and the fallback
+//                                        guard's minimum for it; offline, prints numbers only
 // The bench runs the same GeminiClient the app uses. Without --cold it warms the connection
 // first, exactly like the app does when recording starts.
 
@@ -28,7 +30,11 @@ enum CLI {
         while i < args.count {
             let a = args[i]
             switch a {
-            case "--bench", "--list-models", "--selftest", "--mic-test", "--aac-check", "--server-check": command = a
+            case "--bench", "--list-models", "--selftest", "--mic-test", "--aac-check", "--server-check",
+                 "--speech-check": command = a
+            case "--chars":
+                i += 1
+                if i < args.count { opts.chars = Int(args[i]) }
             case "--server-http-host":
                 guard args.count <= 2 else { return 2 }
                 let value = args.count == 2 ? args[1] : Settings.shared.serverURL
@@ -90,6 +96,7 @@ enum CLI {
         case "--local-models": return listLocalModels()
         case "--download-model": return downloadModel(localModel ?? "")
         case "--server-check": return serverCheck()
+        case "--speech-check": return speechCheck(files, chars: opts.chars)
         case "--bench" where useServer && useLocal:
             print("Выберите один режим замера: --server или --local")
             return 2
@@ -191,14 +198,38 @@ enum CLI {
                 dictionary.refresh()
                 let entries = opts.dictionary ? dictionary.entries(for: nil) : []
                 let chain = models.isEmpty ? settings.models(mode: mode, seconds: seconds) : models
+                let activity = SpeechActivity.measure(samples)
                 let geminiResult: Result<GeminiResult, GeminiError> = waitForCallback { done in
                     gemini.transcribe(audio: upload.data, mimeType: upload.mime, audioSeconds: seconds,
                                      system: Prompts.system(mode: mode, dictionary: entries), user: Prompts.user,
-                                     models: chain, completion: done)
+                                     models: chain,
+                                     accept: { !TranscriptGuard.isSuspect(Prompts.clean($0, mode: mode), activity: activity) },
+                                     completion: done)
                 }
                 switch geminiResult {
                 case .success(let result):
-                    let text = UserDictionary.apply(Prompts.clean(result.text, mode: mode), entries: entries)
+                    let cleaned = Prompts.clean(result.text, mode: mode)
+                    if TranscriptGuard.isSuspect(cleaned, activity: activity) {
+                        // Same rule as the app: confirm or replace locally, never print a fragment as the result.
+                        print("\(file.lastPathComponent): ответ Gemini неполный? \(TranscriptGuard.describe(cleaned, activity))")
+                        let localText = settings.localFallback && local.isAvailable
+                            ? try? waitForCallback({ done in
+                                local.transcribe(samples: samples, language: settings.language,
+                                                 hint: Prompts.whisperHint(dictionary: entries), completion: done)
+                            }).get() : nil
+                        guard let lt = localText, !lt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                            print("\(file.lastPathComponent): не подтверждено, результат не выдан (запись остаётся)")
+                            failed = true
+                            break
+                        }
+                        let useLocal = TranscriptGuard.resolve(gemini: cleaned, local: lt) == .local
+                        let name = local.locate()?.name ?? "локально"
+                        printBenchResult(file: file, start: start,
+                                         engine: useLocal ? "\(name) (Gemini неполный)" : "\(result.model), сверено: \(name)",
+                                         text: UserDictionary.apply(useLocal ? lt : cleaned, entries: entries), quiet: opts.quiet)
+                        break
+                    }
+                    let text = UserDictionary.apply(cleaned, entries: entries)
                     printBenchResult(file: file, start: start, engine: result.model, text: text, quiet: opts.quiet)
                 case .failure(let error) where error.allowsLocalFallback && settings.localFallback && local.isAvailable:
                     let result = waitForCallback { done in
@@ -248,6 +279,30 @@ enum CLI {
         var repeats = 1
         var pause = 1.0
         var quiet = false
+        var chars: Int?
+    }
+
+    private static func speechCheck(_ files: [String], chars: Int?) -> Int32 {
+        guard !files.isEmpty else { print("usage: WhisperDictateLite --speech-check [--chars N] file..."); return 2 }
+        var failed = false
+        for path in files {
+            guard let samples = try? Audio.load(URL(fileURLWithPath: path)) else {
+                print("\((path as NSString).lastPathComponent): не читается"); failed = true; continue
+            }
+            let a = SpeechActivity.measure(samples)
+            var line = String(format: "%@: %.2fs, peak %.2f, speech %.1fs in %d segments, guard %@",
+                              (path as NSString).lastPathComponent, a.seconds, Audio.peak(samples), a.speechSeconds,
+                              a.segments, a.speechSeconds >= TranscriptGuard.minimumSpeechSeconds
+                                ? "min \(TranscriptGuard.expectedLetters(a)) letters" : "off (short speech)")
+            if let n = chars {
+                // Letters ≈ 0.83 × characters for Russian prose with spaces and punctuation.
+                let letters = Int(Double(n) * 0.83)
+                let suspect = a.speechSeconds >= TranscriptGuard.minimumSpeechSeconds && letters < TranscriptGuard.expectedLetters(a)
+                line += " · \(n) chars ≈ \(letters) letters → \(suspect ? "SUSPECT" : "ok")"
+            }
+            print(line)
+        }
+        return failed ? 1 : 0
     }
 
     private static func bench(files: [String], models: [String], mode: DictationMode, cold: Bool,
@@ -273,6 +328,7 @@ enum CLI {
             }
             let seconds = Double(samples.count) / Recorder.sampleRate
             let chain = models.isEmpty ? Settings.shared.models(mode: mode, seconds: seconds) : models
+            let activity = SpeechActivity.measure(samples)
             if !cold {
                 c.warmUp()
                 Thread.sleep(forTimeInterval: 1.0)
@@ -283,8 +339,10 @@ enum CLI {
             let done = DispatchSemaphore(value: 0)
             var line = ""
             var text = ""
+            // Same completeness rule as the app, so a fragment does not win the race here either.
             c.transcribe(audio: upload.data, mimeType: upload.mime, audioSeconds: seconds, system: system,
-                         user: Prompts.user, models: chain) { r in
+                         user: Prompts.user, models: chain,
+                         accept: { !TranscriptGuard.isSuspect(Prompts.clean($0, mode: mode), activity: activity) }) { r in
                 let dt = Date().timeIntervalSince(t0)
                 switch r {
                 case .success(let res):
@@ -293,6 +351,9 @@ enum CLI {
                     line = String(format: "%@\taudio %.1fs\t%@ %dKB\t→ %.2fs\t%@ key#%d tries=%d",
                                   url.lastPathComponent, seconds, upload.mime, upload.data.count / 1024, dt, res.model,
                                   res.keyIndex + 1, res.attempts)
+                    if TranscriptGuard.isSuspect(text, activity: activity) {
+                        line += "\tНЕПОЛНЫЙ? " + TranscriptGuard.describe(text, activity)
+                    }
                 case .failure(let e):
                     failures += 1
                     line = String(format: "%@\taudio %.1fs\tFAILED after %.2fs: %@", url.lastPathComponent,
@@ -439,6 +500,10 @@ enum CLI {
             if !cond { ok = false }
         }
         print("arch=\(machineArch()) macOS=\(ProcessInfo.processInfo.operatingSystemVersionString)")
+        // Checks drive the real pipeline; keep their log lines out of the installed app's log.
+        let selftestLog = FileManager.default.temporaryDirectory.appendingPathComponent("wdl-selftest-\(UUID().uuidString).log")
+        Log.overrideURL = selftestLog
+        defer { try? FileManager.default.removeItem(at: selftestLog) }
 
         var tone = [Int16](repeating: 0, count: 16000)
         for n in 0..<tone.count {
@@ -525,6 +590,7 @@ enum CLI {
         check("recording retention disabled", !RecordingStore.hasAny(in: recDir))
         for (name, passed) in SelftestURLProtocol.run() { check(name, passed) }
         for (name, passed) in DictationServerSelftest.run(samples: tone) { check(name, passed) }
+        for (name, passed) in TranscriptGuardSelftest.run() { check(name, passed) }
 
         let keys = Env.loadKeys()
         print("info gemini keys: \(keys.count)")

@@ -25,7 +25,7 @@ struct LocalEngine {
     let takesLanguage: Bool
 }
 
-final class LocalWhisper {
+class LocalWhisper {
     private let queue = DispatchQueue(label: "local-whisper")
 
     /// The selected transcribe.cpp model if it is downloaded, otherwise whisper.cpp as before.

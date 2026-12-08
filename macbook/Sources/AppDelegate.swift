@@ -12,7 +12,7 @@ import Cocoa
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let settings = Settings.shared
     private let recorder = Recorder()
-    private let gemini = GeminiClient()
+    private let gemini: GeminiClient
     private var server: DictationServer?
     private var serverHealth: Result<DictationServer.Health, DictationServerError>?
     private var serverProbeID: UUID?
@@ -20,7 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var afterServerHealth: (() -> Void)?
     private var serverTask: URLSessionTask?
     private weak var serverStatusItem: NSMenuItem?
-    private let local = LocalWhisper()
+    private let local: LocalWhisper
     private let paster = Paster()
     private let hotkey = HotkeyMonitor()
     private let audioQueue = DispatchQueue(label: "audio")
@@ -44,6 +44,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastInfo = ""
     private var flash: String?
     private var sounds: [String: NSSound] = [:]
+    /// Selftest only: receives delivered text instead of the clipboard / paste, no notification.
+    private var testSink: ((String) -> Void)?
+
+    init(gemini: GeminiClient, local: LocalWhisper) {
+        self.gemini = gemini
+        self.local = local
+        super.init()
+    }
+
+    override convenience init() { self.init(gemini: GeminiClient(), local: LocalWhisper()) }
 
     // MARK: - Lifecycle
 
@@ -423,8 +433,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let app = context
         let system = Prompts.system(mode: mode, dictionary: dictionary.entries(for: app))
         let upload = upload ?? Audio.encodeForUpload(samples, format: settings.audioFormat)
+        // How long the person actually spoke, pauses excluded: the only evidence of a cut answer.
+        let activity = SpeechActivity.measure(samples)
         gemini.transcribe(audio: upload.data, mimeType: upload.mime, audioSeconds: seconds, system: system,
-                          user: Prompts.user, models: settings.models(mode: mode, seconds: seconds)) { result in
+                          user: Prompts.user, models: settings.models(mode: mode, seconds: seconds),
+                          accept: { !TranscriptGuard.isSuspect(Prompts.clean($0, mode: mode), activity: activity) }) { result in
             DispatchQueue.main.async {
                 guard token == self.session, self.state == .processing else { return }
                 switch result {
@@ -440,6 +453,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         return
                     }
                     let engine = r.attempts > 1 ? "\(r.model), попыток \(r.attempts)" : r.model
+                    if TranscriptGuard.isSuspect(text, activity: activity) {
+                        Log.write("gemini answer incomplete? \(TranscriptGuard.describe(text, activity)) engine=\(engine)")
+                        self.verifyLocally(samples, gemini: text, engine: engine, activity: activity, mode: mode,
+                                           released: released, seconds: seconds, token: token)
+                        return
+                    }
                     self.deliver(text, mode: mode, released: released,
                                  seconds: seconds, engine: engine, key: r.keyIndex, requests: r.attempts)
                 case .failure(let e):
@@ -453,6 +472,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
+    }
+
+    /// Gemini's answer is too short for the speech heard. The local engine decides: it either
+    /// confirms the answer (slow speech) or its own full transcript is pasted instead. If it
+    /// cannot run, nothing is pasted; the recording stays for "Повторить". No paid retry.
+    private func verifyLocally(_ samples: [Int16], gemini text: String, engine: String, activity: SpeechActivity,
+                               mode: DictationMode, released: Date, seconds: Double, token: Int) {
+        guard settings.localFallback && local.isAvailable else {
+            failIncomplete(samples, gemini: text, activity: activity, why: "локальная проверка недоступна")
+            return
+        }
+        local.transcribe(samples: samples, language: settings.language,
+                         hint: Prompts.whisperHint(dictionary: dictionary.entries(for: context))) { result in
+            DispatchQueue.main.async {
+                guard token == self.session, self.state == .processing else { return }
+                guard case .success(let localText) = result,
+                      !localText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    self.failIncomplete(samples, gemini: text, activity: activity, why: "локальный движок не распознал")
+                    return
+                }
+                let name = self.local.locate()?.name ?? "локально"
+                switch TranscriptGuard.resolve(gemini: text, local: localText) {
+                case .gemini:
+                    Log.write("gemini answer confirmed locally: local letters=\(TranscriptGuard.letters(localText))")
+                    self.deliver(text, mode: mode, released: released, seconds: seconds,
+                                 engine: "\(engine), сверено: \(name)")
+                case .local:
+                    Log.write("gemini answer incomplete, local letters=\(TranscriptGuard.letters(localText)): using local")
+                    self.deliver(localText, mode: self.settings.mode, released: released, seconds: seconds,
+                                 engine: "\(name) (Gemini неполный)")
+                    self.note("Gemini вернул неполный текст — вставлен локальный, без причёсывания")
+                }
+            }
+        }
+    }
+
+    /// Explicit status instead of a silent fragment. The fragment is only reachable from the menu.
+    private func failIncomplete(_ samples: [Int16], gemini text: String, activity: SpeechActivity, why: String) {
+        Log.write("gemini answer not pasted: \(TranscriptGuard.describe(text, activity)) (\(why))")
+        lastText = text
+        fail(samples, String(format: "Gemini вернул неполный текст (%d зн. на %.0f с речи), не вставлен; обрывок — «Скопировать последний текст»",
+                             text.count, activity.speechSeconds))
     }
 
     private func runLocal(_ samples: [Int16], released: Date, seconds: Double, token: Int, reason: String?) {
@@ -494,7 +555,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var out = dictionary.apply(text, bundleID: context)
         if settings.appendSpace && mode != .code { out += " " }
         lastText = out
-        if settings.paste {
+        if let sink = testSink {
+            sink(out)
+        } else if settings.paste {
             paster.paste(out, restore: settings.restoreClipboard, restoreDelay: settings.restoreDelay)
         } else {
             paster.copy(out)
@@ -540,6 +603,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         flash = message
         play("error")
         updateIcon()
+        if testSink != nil { return }
         let script = "display notification \(appleScriptString(message)) with title \"Whisper Dictate Lite\""
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
@@ -1042,5 +1106,45 @@ extension AppDelegate {
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         app.retryFailed()
         return app.pendingAudio == audio && app.afterServerHealth != nil && app.state == .processing
+    }
+}
+
+extension AppDelegate {
+    struct GuardOutcome {
+        var delivered: String?
+        var failedKept = false      // recording kept for "Повторить", nothing pasted
+        var lastText: String?
+    }
+
+    /// Runs the real Gemini fallback pipeline (process → runGemini → guard → local / fail) with
+    /// injected transports. Nothing is pasted, copied, notified or sent to Google.
+    static func testGeminiGuard(gemini: GeminiClient, local: LocalWhisper, samples: [Int16],
+                                localFallback: Bool) -> GuardOutcome {
+        let app = AppDelegate(gemini: gemini, local: local)
+        let settings = app.settings
+        let saved = (settings.localOnly, settings.serverEnabled, settings.audioFormat, settings.mode,
+                     settings.localFallback, settings.paste, settings.appendSpace)
+        defer {
+            (settings.localOnly, settings.serverEnabled, settings.audioFormat, settings.mode,
+             settings.localFallback, settings.paste, settings.appendSpace) = saved
+        }
+        settings.localOnly = false
+        settings.serverEnabled = false
+        settings.audioFormat = "wav"
+        settings.mode = .normal
+        settings.localFallback = localFallback
+        settings.paste = false
+        settings.appendSpace = false
+        app.context = "test.guard"
+        var outcome = GuardOutcome()
+        app.testSink = { outcome.delivered = $0 }
+        app.process(samples: samples, peak: Audio.peak(samples), released: Date())
+        let until = Date().addingTimeInterval(20)
+        while app.state == .processing && Date() < until {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        outcome.failedKept = app.state == .idle && app.failedAudio == samples && outcome.delivered == nil
+        outcome.lastText = app.lastText
+        return outcome
     }
 }
